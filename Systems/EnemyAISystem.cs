@@ -38,7 +38,7 @@ namespace BattleSystemECS.Systems
         // 狂怒/诱饵/阶段切换/LastStand 的响应最多延迟 AiTickIntervalFrames-1 帧。
         // 帧号取 store.CurrentFrame（BeginFrame 每帧 +1）；首调与同一帧内重复调用
         // Update() 时照常求值（帧未推进的测试/多调路径保持旧行为）。
-        public const int AiTickIntervalFrames = 2;
+        public const int AiTickIntervalFrames = 3;
         private int _lastUpdateFrame = -1;
         // Per-turn cached fields for cache locality
         private List<int> _activeEnemyList;

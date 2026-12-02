@@ -30,17 +30,17 @@ namespace BattleSystemECS.Tests.Framework
             Store.PositionX[far] = 5f;
             Store.PositionY[far] = 5.5f;
 
-            TickTowerFrame(attack, 2);
-            Assert.Equal(980f, Store.EnemyHealth[near], 3);
-            Assert.Equal(1000f, Store.EnemyHealth[far], 3);
+            // 第 2–7 帧复用缓存（刷新间隔 8 帧）：塔继续打 near。
+            for (int frame = 2; frame <= 7; frame++)
+            {
+                TickTowerFrame(attack, frame);
+                Assert.Equal(1000f - 10f * frame, Store.EnemyHealth[near], 3);
+                Assert.Equal(1000f, Store.EnemyHealth[far], 3);
+            }
 
-            TickTowerFrame(attack, 3);
-            Assert.Equal(970f, Store.EnemyHealth[near], 3);
-            Assert.Equal(1000f, Store.EnemyHealth[far], 3);
-
-            // 第 4 帧是该塔的刷新帧（(4 + 0) % 4 == 0）：重扫后切到更近的 far。
-            TickTowerFrame(attack, 4);
-            Assert.Equal(970f, Store.EnemyHealth[near], 3);
+            // 第 8 帧是该塔的刷新帧（(8 + 0) % 8 == 0）：重扫后切到更近的 far。
+            TickTowerFrame(attack, 8);
+            Assert.Equal(930f, Store.EnemyHealth[near], 3);
             Assert.Equal(990f, Store.EnemyHealth[far], 3);
         }
 
@@ -77,13 +77,14 @@ namespace BattleSystemECS.Tests.Framework
             int enemy = Enemy(e => { e.X = 5f; e.Y = 6f; e.Health = 1000f; e.MaxHealth = 1000f; });
 
             // 刷新帧之前不重扫：敌人进场后仍不被打。
-            TickTowerFrame(attack, 2);
-            Assert.Equal(1000f, Store.EnemyHealth[enemy], 3);
-            TickTowerFrame(attack, 3);
-            Assert.Equal(1000f, Store.EnemyHealth[enemy], 3);
+            for (int frame = 2; frame <= 7; frame++)
+            {
+                TickTowerFrame(attack, frame);
+                Assert.Equal(1000f, Store.EnemyHealth[enemy], 3);
+            }
 
-            // 第 4 帧刷新：重扫后命中。
-            TickTowerFrame(attack, 4);
+            // 第 8 帧刷新：重扫后命中。
+            TickTowerFrame(attack, 8);
             Assert.Equal(990f, Store.EnemyHealth[enemy], 3);
         }
 
@@ -119,14 +120,17 @@ namespace BattleSystemECS.Tests.Framework
             Assert.Equal(EnemyActionType.MoveToTarget, Store.GetEnemyActionEnum(eid));
 
             Store.EnemyBehaviorTree[eid] = ActionTree("retreat", EnemyActionType.Retreat);
-            TickAiFrame(ai, 2); // 偶数帧：决策帧
+            TickAiFrame(ai, 2); // 非决策帧：换树也不改动作
+            Assert.Equal(EnemyActionType.MoveToTarget, Store.GetEnemyActionEnum(eid));
+            TickAiFrame(ai, 3); // 决策帧（3 % 3 == 0）：动作跟上
             Assert.Equal(EnemyActionType.Retreat, Store.GetEnemyActionEnum(eid));
 
             Store.EnemyBehaviorTree[eid] = ActionTree("dodge", EnemyActionType.Dodge);
-            TickAiFrame(ai, 3); // 奇数帧：非决策帧，换树也不改动作
+            TickAiFrame(ai, 4); // 非决策帧
             Assert.Equal(EnemyActionType.Retreat, Store.GetEnemyActionEnum(eid));
-
-            TickAiFrame(ai, 4); // 偶数帧：决策帧，动作跟上
+            TickAiFrame(ai, 5); // 非决策帧
+            Assert.Equal(EnemyActionType.Retreat, Store.GetEnemyActionEnum(eid));
+            TickAiFrame(ai, 6); // 决策帧（6 % 3 == 0）：动作跟上
             Assert.Equal(EnemyActionType.Dodge, Store.GetEnemyActionEnum(eid));
         }
 
@@ -140,9 +144,9 @@ namespace BattleSystemECS.Tests.Framework
 
             TickAiFrame(ai, 1); // 决策帧：2.5 -> 1.5
             Assert.Equal(1.5f, Store.EnemyAttackCooldownLeft[eid], 3);
-            TickAiFrame(ai, 2); // 决策帧：1.5 -> 0.5
+            TickAiFrame(ai, 2); // 非决策帧：冷却照常递减到 0.5
             Assert.Equal(0.5f, Store.EnemyAttackCooldownLeft[eid], 3);
-            TickAiFrame(ai, 3); // 非决策帧：冷却照常递减到 0
+            TickAiFrame(ai, 3); // 决策帧：0.5 -> 0
             Assert.Equal(0f, Store.EnemyAttackCooldownLeft[eid], 3);
         }
 

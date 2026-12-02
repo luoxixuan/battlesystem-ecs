@@ -71,7 +71,7 @@ namespace BattleSystemECS.Systems
         // 散射（ProjectileCount>1）与多重打击（MultiStrikeCount>0）需逐发用候选缓冲
         // 选额外目标，也不走缓存路径。缓存按 towerId 索引并存塔位置，实体 id 被
         // 回收重建到不同位置时缓存自动失效。
-        public const int TargetCacheRefreshIntervalFrames = 4;
+        public const int TargetCacheRefreshIntervalFrames = 8;
         private const int NoCachedTarget = -2;
         private int[] _cachedTarget = Array.Empty<int>();
         private int[] _cachedTargetFrame = Array.Empty<int>();
