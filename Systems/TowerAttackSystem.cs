@@ -533,6 +533,14 @@ namespace BattleSystemECS.Systems
             // 并行阶段每个 tower index 独占一个缓冲，禁止共享 List/HashSet/Random/lock。
             EnsureTowerCollectBuffers(activeTowerIds.Count);
 
+            // 目标循环按距离打分时用的平方距离（只在 Furthest/Nearest 模式下调用）。
+            float DistSqTo(int enemyId, float tx, float ty)
+            {
+                float dx = store.PositionX[enemyId] - tx;
+                float dy = store.PositionY[enemyId] - ty;
+                return dx * dx + dy * dy;
+            }
+
             Action<int> towerBody = ti =>
             {
                 TowerCollectBuffer collect = _towerCollectBuffers[ti];
@@ -759,6 +767,19 @@ namespace BattleSystemECS.Systems
                             break;
                     }
 
+                    // 每塔不变的量提到循环外：每候选重复读这些数组是纯浪费。
+                    bool pathHugOnly = store.TowerPathHugOnly[towerId];
+                    bool towerIsAntiPhase = store.TowerIsAntiPhase[towerId];
+                    bool canHitAir = store.TowerCanHitAir[towerId];
+                    bool canHitGround = store.TowerCanHitGround[towerId];
+                    bool requiresLOS = store.TowerRequiresLOS[towerId];
+                    bool towerIsPhasing = store.TowerIsPhasing[towerId];
+                    // 雾战可见性字典每候选查一次字典改成每塔查一次。
+                    bool hasVision = store.TowerVisionRadius[towerId] > 0f;
+                    bool[] visArray = null;
+                    if (hasVision)
+                        store.TowerVisibilityByTower.TryGetValue(towerId, out visArray);
+
                     for (int ci = 0; ci < candidateCount; ci++)
                     {
                         int enemyId = candidates[ci];
@@ -766,7 +787,7 @@ namespace BattleSystemECS.Systems
 
                         // Path-Hug filter: skip enemies that are off-path (no PathId assigned).
                         // Zero-overhead when TowerPathHugOnly[towerId] is false (the default).
-                        if (store.TowerPathHugOnly[towerId] && store.EnemyPathId[enemyId] < 0) continue;
+                        if (pathHugOnly && store.EnemyPathId[enemyId] < 0) continue;
 
                         // Round 174 Direction 8 — Stalker filter: skip enemies that are stalkers
                         // AND not yet revealed. The bool read is one branch — non-stalkers
@@ -783,9 +804,9 @@ namespace BattleSystemECS.Systems
                         // TowerVisibilityByTower[towerId][enemyId] — only towers with VisionRadius > 0 have entries
                         // Towers without fog (VisionRadius=0) are not in the dictionary — treat as visible
                         bool isVisible = true;
-                        if (store.TowerVisionRadius[towerId] > 0f)
+                        if (hasVision)
                         {
-                            if (store.TowerVisibilityByTower.TryGetValue(towerId, out bool[] visArray) && visArray != null && enemyId >= 0 && enemyId < visArray.Length)
+                            if (visArray != null && enemyId >= 0 && enemyId < visArray.Length)
                                 isVisible = visArray[enemyId];
                             else
                                 isVisible = false; // fog tower but enemy not in range
@@ -793,12 +814,10 @@ namespace BattleSystemECS.Systems
                         if (!isVisible) continue;
 
                         // Phase filter: skip phased enemies unless this tower is anti-phase (magic tower)
-                        if (store.EnemyIsPhased[enemyId] && !store.TowerIsAntiPhase[towerId]) continue;
+                        if (store.EnemyIsPhased[enemyId] && !towerIsAntiPhase) continue;
 
                         // Height-layer filter: skip enemies that this tower cannot hit
                         bool enemyFlying = store.EnemyIsFlying[enemyId];
-                        bool canHitAir = store.TowerCanHitAir[towerId];
-                        bool canHitGround = store.TowerCanHitGround[towerId];
                         if (enemyFlying && !canHitAir) continue;
                         if (!enemyFlying && !canHitGround) continue;
 
@@ -806,7 +825,7 @@ namespace BattleSystemECS.Systems
                         // Default: TowerRequiresLOS[towerId] = false → LoS check skipped (backward compat).
                         // Phasing towers (TowerIsPhasing) ignore LoS — their shots phase through any
                         // TowerBlocksLOS obstacles, regardless of TowerRequiresLOS state.
-                        if (store.TowerRequiresLOS[towerId] && !store.TowerIsPhasing[towerId])
+                        if (requiresLOS && !towerIsPhasing)
                         {
                             float losTx = store.PositionX[enemyId];
                             float losTy = store.PositionY[enemyId];
@@ -814,20 +833,13 @@ namespace BattleSystemECS.Systems
                                 continue;
                         }
 
-                        float ex = store.PositionX[enemyId];
-                        float ey = store.PositionY[enemyId];
-
-                        float dx = ex - tx;
-                        float dy = ey - ty;
-
-                        float distSq = dx * dx + dy * dy;
-
+                        // 距离只在按距离选目标的模式下才算；血量/出生帧模式跳过位置读取与 distSq。
                         float score;
                         bool isBetter;
                         switch (targetingMode)
                         {
                             case TowerTargetingMode.Furthest:
-                                score = distSq;
+                                score = DistSqTo(enemyId, tx, ty);
                                 isBetter = score > bestScore;
                                 break;
                             case TowerTargetingMode.LowestHealth:
@@ -847,8 +859,8 @@ namespace BattleSystemECS.Systems
                                 isBetter = score > bestScore;
                                 break;
                             default: // Nearest — minimize distance
-                                score = distSq;
-                                isBetter = distSq < bestScore;
+                                score = DistSqTo(enemyId, tx, ty);
+                                isBetter = score < bestScore;
                                 break;
                         }
 

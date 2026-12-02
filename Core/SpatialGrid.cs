@@ -235,6 +235,17 @@ namespace BattleSystemECS.Core
                     if (cellCount == 0) continue;
 
                     int baseOffset = cellIndex * CellCapacity;
+                    // 整格在圆内：直接拷 ID，跳过逐个距离测试。最远角距离留 0.01 余量，
+                    // 保证浮点舍入不会把圆外的敌人放进来；Rebuild 已保证入格敌人的
+                    // 坐标有限且落在格内（NaN/∞/越界在入格时就被跳过）。
+                    float fx = Math.Max(Math.Abs(gx - towerX), Math.Abs(gx + 1f - towerX));
+                    float fy = Math.Max(Math.Abs(gy - towerY), Math.Abs(gy + 1f - towerY));
+                    if (fx * fx + fy * fy <= rangeSq - 0.01f)
+                    {
+                        for (int i = 0; i < cellCount; i++)
+                            buffer[count++] = _gridData[baseOffset + i];
+                        continue;
+                    }
                     for (int i = 0; i < cellCount; i++)
                     {
                         int eid = _gridData[baseOffset + i];
@@ -277,6 +288,15 @@ namespace BattleSystemECS.Core
                     if (count == 0) continue;
 
                     int baseOffset = cellIndex * CellCapacity;
+                    // 整格在圆内：直接拷 ID，跳过逐个距离测试（余量说明见上一个重载）。
+                    float fx = Math.Max(Math.Abs(gx - towerX), Math.Abs(gx + 1f - towerX));
+                    float fy = Math.Max(Math.Abs(gy - towerY), Math.Abs(gy + 1f - towerY));
+                    if (fx * fx + fy * fy <= rangeSq - 0.01f)
+                    {
+                        for (int i = 0; i < count; i++)
+                            output.Add(_gridData[baseOffset + i]);
+                        continue;
+                    }
                     for (int i = 0; i < count; i++)
                     {
                         int eid = _gridData[baseOffset + i];
