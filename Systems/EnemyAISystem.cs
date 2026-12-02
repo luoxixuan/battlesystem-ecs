@@ -76,7 +76,10 @@ namespace BattleSystemECS.Systems
         private readonly List<BossPhaseChangedEvent> _phaseChangeEvents
             = new List<BossPhaseChangedEvent>();
 
-        // BT evaluation cache — invalidates when enemy health, charge counter, or stun duration changes.
+        // BT evaluation cache — 键 = 树实际读取的输入（见 BTCachedTree.InputMask）+ 眩晕状态。
+        // 旧键是“敌人生命/玩家生命/蓄力/眩晕”五项全比：玩家攻击每帧扣所有敌人的血，
+        // 导致缓存永不命中。位置、攻击就绪只在树用到时才参与比较；树引用本身也参与
+        // 比较（换树即失效）。眩晕始终参与（眩晕短路在 BT 之外）。
         private float _cachedPlayerHealth = -1;
         private readonly float[] _enemyHealthCache = new float[ComponentStore.MAX_ENTITIES];
         private readonly int[] _enemyChargeCounterCache = new int[ComponentStore.MAX_ENTITIES];
@@ -84,6 +87,15 @@ namespace BattleSystemECS.Systems
         private readonly bool[] _stunFlagCache = new bool[ComponentStore.MAX_ENTITIES];
         private readonly EnemyActionType[] _lastActionCache = new EnemyActionType[ComponentStore.MAX_ENTITIES];
         private readonly string[] _lastActionStringCache = new string[ComponentStore.MAX_ENTITIES];
+        // 掩码相关键缓存：位置（敌人 + 玩家）与攻击就绪。
+        private readonly float[] _enemyPosXCache = new float[ComponentStore.MAX_ENTITIES];
+        private readonly float[] _enemyPosYCache = new float[ComponentStore.MAX_ENTITIES];
+        private float _playerPosXCache;
+        private float _playerPosYCache;
+        private readonly bool[] _enemyAttackReadyCache = new bool[ComponentStore.MAX_ENTITIES];
+        private readonly BTCachedTree[] _enemyBtCache = new BTCachedTree[ComponentStore.MAX_ENTITIES];
+        // 回退路径（无行为树）按类型名查树：类型名变化即失效。
+        private readonly string[] _enemyTypeNameCache = new string[ComponentStore.MAX_ENTITIES];
 
         public EnemyAISystem(ComponentStore store, IRenderer logger, int playerId, GameConfig gameConfig,
             global::BattleSystemECS.Content.Contracts.IEnemyAbilityCommandPort enemyAbilitySystem, global::BattleSystemECS.Content.Contracts.ICombatTuningView techTreeSystem = null,
@@ -120,6 +132,67 @@ namespace BattleSystemECS.Systems
             _cachedPlayerHealth = store.PlayerCurrentHealth[playerId];
             _playerHasKnockbackImmunity = techTreeSystem?.GetKnockbackImmunity() ?? false;
             _currentDeltaTime = deltaTime;
+        }
+
+        /// <summary>
+        /// BT 缓存命中判定：只比较该敌人当前行为树实际读取的输入（InputMask），
+        /// 外加眩晕（BT 外短路）与树引用（换树即失效）。未建掩码的树（手工构造/回退）
+        /// 按 All 处理，与旧五项全比逻辑等价。
+        /// </summary>
+        private bool IsBtCacheHit(BTCachedTree cachedBt, int enemyId,
+            float enemyHealth, float playerHealth, int chargeCounter,
+            bool stunFlag, float stunDuration)
+        {
+            if (!ReferenceEquals(_enemyBtCache[enemyId], cachedBt))
+                return false;
+            if (_stunFlagCache[enemyId] != stunFlag ||
+                _enemyStunDurationCache[enemyId] != stunDuration)
+                return false;
+            // null 树走 GetFallbackAction（只读位置）；手工构造的树（无掩码）保守按 All。
+            BTInputMask mask = cachedBt == null ? BTInputMask.Position
+                : cachedBt.InputMaskComputed ? cachedBt.InputMask : BTInputMask.All;
+            if (cachedBt == null &&
+                !ReferenceEquals(_enemyTypeNameCache[enemyId], store.GetEnemyTypeName(enemyId)))
+                return false;
+            if ((mask & BTInputMask.Position) != 0)
+            {
+                if (_enemyPosXCache[enemyId] != store.PositionX[enemyId] ||
+                    _enemyPosYCache[enemyId] != store.PositionY[enemyId] ||
+                    _playerPosXCache != _playerX || _playerPosYCache != _playerY)
+                    return false;
+            }
+            if ((mask & BTInputMask.EnemyHealth) != 0 && _enemyHealthCache[enemyId] != enemyHealth)
+                return false;
+            if ((mask & BTInputMask.PlayerHealth) != 0 && _cachedPlayerHealth != playerHealth)
+                return false;
+            if ((mask & BTInputMask.Charge) != 0 && _enemyChargeCounterCache[enemyId] != chargeCounter)
+                return false;
+            if ((mask & BTInputMask.AttackReady) != 0 && _enemyAttackReadyCache[enemyId] != store.IsEnemyAttackReady(enemyId))
+                return false;
+            return true;
+        }
+
+        /// <summary>缓存未命中、BT 评估后记录本次键值（只写掩码内的输入 + 眩晕 + 树引用）。</summary>
+        private void StoreBtCacheKey(int enemyId, BTCachedTree cachedBt,
+            float enemyHealth, int chargeCounter, bool stunFlag, float stunDuration)
+        {
+            BTInputMask mask = cachedBt == null ? BTInputMask.Position
+                : cachedBt.InputMaskComputed ? cachedBt.InputMask : BTInputMask.All;
+            _enemyBtCache[enemyId] = cachedBt;
+            if (cachedBt == null)
+                _enemyTypeNameCache[enemyId] = store.GetEnemyTypeName(enemyId);
+            _stunFlagCache[enemyId] = stunFlag;
+            _enemyStunDurationCache[enemyId] = stunDuration;
+            if ((mask & BTInputMask.Position) != 0)
+            {
+                _enemyPosXCache[enemyId] = store.PositionX[enemyId];
+                _enemyPosYCache[enemyId] = store.PositionY[enemyId];
+                _playerPosXCache = _playerX;
+                _playerPosYCache = _playerY;
+            }
+            if ((mask & BTInputMask.EnemyHealth) != 0) _enemyHealthCache[enemyId] = enemyHealth;
+            if ((mask & BTInputMask.Charge) != 0) _enemyChargeCounterCache[enemyId] = chargeCounter;
+            if ((mask & BTInputMask.AttackReady) != 0) _enemyAttackReadyCache[enemyId] = store.IsEnemyAttackReady(enemyId);
         }
 
         /// <summary>
@@ -347,11 +420,8 @@ namespace BattleSystemECS.Systems
                             store.SetEnemyAttackDamage(enemyId, store.EnemyDamage[enemyId] * lsDmgMult);
                     }
 
-                    if (_enemyHealthCache[enemyId] == enemyHealth &&
-                        _cachedPlayerHealth == playerHealth &&
-                        _enemyChargeCounterCache[enemyId] == chargeCounter &&
-                        _stunFlagCache[enemyId] == stunFlag &&
-                        _enemyStunDurationCache[enemyId] == stunDuration)
+                    if (IsBtCacheHit(cachedBt, enemyId, enemyHealth, playerHealth,
+                        chargeCounter, stunFlag, stunDuration))
                     {
                         store.SetEnemyActionEnum(enemyId, _lastActionCache[enemyId]);
                         if (IsAbilityAction(_lastActionCache[enemyId]))
@@ -427,10 +497,8 @@ namespace BattleSystemECS.Systems
                     store.SetEnemyActionEnum(enemyId, actionEnum);
                     store.EnemyCastAbilityId[enemyId] = abilityId;
 
-                    _enemyHealthCache[enemyId] = enemyHealth;
-                    _enemyChargeCounterCache[enemyId] = chargeCounter;
-                    _stunFlagCache[enemyId] = stunFlag;
-                    _enemyStunDurationCache[enemyId] = stunDuration;
+                    StoreBtCacheKey(enemyId, cachedBt, enemyHealth,
+                        chargeCounter, stunFlag, stunDuration);
                     _lastActionCache[enemyId] = actionEnum;
                     _lastActionStringCache[enemyId] = action;
 
@@ -640,11 +708,8 @@ namespace BattleSystemECS.Systems
                                 store.SetEnemyAttackDamage(enemyId, store.EnemyDamage[enemyId] * lsDmgMult);
                         }
 
-                        if (_enemyHealthCache[enemyId] == enemyHealth &&
-                            _cachedPlayerHealth == playerHealth &&
-                            _enemyChargeCounterCache[enemyId] == chargeCounter &&
-                            _stunFlagCache[enemyId] == stunFlag &&
-                            _enemyStunDurationCache[enemyId] == stunDuration)
+                        if (IsBtCacheHit(cachedBt, enemyId, enemyHealth, playerHealth,
+                            chargeCounter, stunFlag, stunDuration))
                         {
                             store.SetEnemyActionEnum(enemyId, _lastActionCache[enemyId]);
                             if (IsAbilityAction(_lastActionCache[enemyId]))
@@ -718,10 +783,8 @@ namespace BattleSystemECS.Systems
                         store.SetEnemyActionEnum(enemyId, actionEnum);
                         store.EnemyCastAbilityId[enemyId] = abilityId;
 
-                        _enemyHealthCache[enemyId] = enemyHealth;
-                        _enemyChargeCounterCache[enemyId] = chargeCounter;
-                        _stunFlagCache[enemyId] = stunFlag;
-                        _enemyStunDurationCache[enemyId] = stunDuration;
+                        StoreBtCacheKey(enemyId, cachedBt, enemyHealth,
+                            chargeCounter, stunFlag, stunDuration);
                         _lastActionCache[enemyId] = actionEnum;
                         _lastActionStringCache[enemyId] = action;
 

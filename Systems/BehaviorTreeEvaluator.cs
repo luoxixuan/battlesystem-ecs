@@ -13,11 +13,36 @@ namespace BattleSystemECS.Systems
 
     public enum BTNodeType { Sequence, Selector, Condition, Action }
 
+    /// <summary>行为树条件种类——构建期由条件字符串一次性映射，避免每帧字符串 switch。</summary>
+    public enum BTConditionKind { Unknown = 0, TargetInRange, HealthBelow, CanAttack, IsCharging }
+
+    /// <summary>比较运算符种类——构建期由运算符字符串一次性映射，默认 &lt;=（与旧 Compare 的缺省分支一致）。</summary>
+    public enum BTOperatorKind { Lte = 0, Gt, Lt, Gte, Eq, Neq }
+
+    /// <summary>
+    /// 行为树输入依赖掩码——构建期由树内全部条件推导：缓存只在树实际读取的输入上失效。
+    /// 未知条件 / 未经构建器创建的树一律视为 All（保守，等同旧行为）。
+    /// </summary>
+    [Flags]
+    public enum BTInputMask
+    {
+        None = 0,
+        Position = 1,      // 敌人位置 / 玩家位置（target_in_range、can_attack）
+        EnemyHealth = 2,   // 敌人生命比（health_below）
+        PlayerHealth = 4,  // 玩家生命（目前没有任何条件读取，保留位以便保守回退）
+        Charge = 8,        // 蓄力计数（is_charging）
+        AttackReady = 16,  // 攻击就绪（can_attack）
+        All = Position | EnemyHealth | PlayerHealth | Charge | AttackReady
+    }
+
     public class BTCachedTree
     {
         public string MonsterType;
         public BTCachedNode Root; // null → use fallback
         public BTCachedNode[] Nodes; // flat array for O(1) index access
+        // 构建期推导的输入依赖掩码；InputMaskComputed 为 false（手工构造的树）时调用方必须按 All 处理。
+        public BTInputMask InputMask;
+        public bool InputMaskComputed;
     }
 
     public class BTCachedNode
@@ -32,6 +57,9 @@ namespace BattleSystemECS.Systems
         public EnemyActionType PrecomputedActionEnum; // precomputed at build time; None if not Action
         // Ability ID for enemy_cast_* action nodes
         public string AbilityId;
+        // 构建期映射的条件/运算符枚举（与 Condition/Operator 字符串同义；手工构造的节点为 Unknown/Lte）。
+        public BTConditionKind ConditionEnum;
+        public BTOperatorKind OperatorEnum;
     }
 
     // ============================================================
@@ -216,6 +244,46 @@ namespace BattleSystemECS.Systems
             int playerId)
         {
             if (store == null) return false;
+            // 手工构造的节点（ConditionEnum == Unknown 但 Condition 字符串非空）走字符串回退，
+            // 与旧行为完全一致；构建器生成的树永远走枚举分支。
+            switch (node.ConditionEnum)
+            {
+                case BTConditionKind.TargetInRange:
+                {
+                    float ex = store.PositionX[enemyId], ey = store.PositionY[enemyId];
+                    float px = store.PositionX[playerId], py = store.PositionY[playerId];
+                    float dist = Math.Abs(ex - px) + Math.Abs(ey - py);
+                    return Compare(dist, node.Value, node.OperatorEnum);
+                }
+                case BTConditionKind.HealthBelow:
+                {
+                    float h = store.EnemyHealth[enemyId], mh = store.EnemyMaxHealth[enemyId];
+                    if (mh <= 0f) return false;
+                    return Compare(h / mh, node.Value, node.OperatorEnum);
+                }
+                case BTConditionKind.CanAttack:
+                {
+                    if (!store.IsEnemyAttackReady(enemyId)) return false;
+                    float ex = store.PositionX[enemyId], ey = store.PositionY[enemyId];
+                    float px = store.PositionX[playerId], py = store.PositionY[playerId];
+                    return Compare(Math.Abs(ex - px) + Math.Abs(ey - py), 1.5f, node.OperatorEnum);
+                }
+                case BTConditionKind.IsCharging:
+                    return Compare(store.GetEnemyAIChargeCounter(enemyId), 0, BTOperatorKind.Gt);
+                case BTConditionKind.Unknown:
+                    return EvaluateConditionByString(node, enemyId, store, playerId);
+                default:
+                    return false;
+            }
+        }
+
+        /// <summary>字符串条件回退：仅手工构造节点使用，语义与旧 EvaluateCondition 完全一致。</summary>
+        private static bool EvaluateConditionByString(
+            BTCachedNode node,
+            int enemyId,
+            ComponentStore store,
+            int playerId)
+        {
             switch (node.Condition)
             {
                 case "target_in_range":
@@ -223,39 +291,39 @@ namespace BattleSystemECS.Systems
                     float ex = store.PositionX[enemyId], ey = store.PositionY[enemyId];
                     float px = store.PositionX[playerId], py = store.PositionY[playerId];
                     float dist = Math.Abs(ex - px) + Math.Abs(ey - py);
-                    return Compare(dist, node.Value, node.Operator);
+                    return Compare(dist, node.Value, BTCachedTreeBuilder.MapOperator(node.Operator));
                 }
                 case "health_below":
                 {
                     float h = store.EnemyHealth[enemyId], mh = store.EnemyMaxHealth[enemyId];
                     if (mh <= 0f) return false;
-                    return Compare(h / mh, node.Value, node.Operator);
+                    return Compare(h / mh, node.Value, BTCachedTreeBuilder.MapOperator(node.Operator));
                 }
                 case "can_attack":
                 {
                     if (!store.IsEnemyAttackReady(enemyId)) return false;
                     float ex = store.PositionX[enemyId], ey = store.PositionY[enemyId];
                     float px = store.PositionX[playerId], py = store.PositionY[playerId];
-                    return Compare(Math.Abs(ex - px) + Math.Abs(ey - py), 1.5f, node.Operator);
+                    return Compare(Math.Abs(ex - px) + Math.Abs(ey - py), 1.5f, BTCachedTreeBuilder.MapOperator(node.Operator));
                 }
                 case "is_charging":
-                    return Compare(store.GetEnemyAIChargeCounter(enemyId), 0, ">");
+                    return Compare(store.GetEnemyAIChargeCounter(enemyId), 0, BTOperatorKind.Gt);
                 default:
                     return false;
             }
         }
 
-        private static bool Compare(float lhs, float rhs, string op)
+        private static bool Compare(float lhs, float rhs, BTOperatorKind op)
         {
             return op switch
             {
-                ">"  => lhs > rhs,
-                "<"  => lhs < rhs,
-                ">=" => lhs >= rhs,
-                "<=" => lhs <= rhs,
-                "==" => lhs == rhs,
-                "!=" => lhs != rhs,
-                _    => lhs <= rhs,
+                BTOperatorKind.Gt => lhs > rhs,
+                BTOperatorKind.Lt => lhs < rhs,
+                BTOperatorKind.Gte => lhs >= rhs,
+                BTOperatorKind.Lte => lhs <= rhs,
+                BTOperatorKind.Eq => lhs == rhs,
+                BTOperatorKind.Neq => lhs != rhs,
+                _ => lhs <= rhs,
             };
         }
     }
@@ -302,6 +370,47 @@ namespace BattleSystemECS.Systems
             };
         }
 
+        /// <summary>条件字符串 → 枚举（构建期一次映射；未知条件返回 Unknown）。</summary>
+        internal static BTConditionKind MapCondition(string condition)
+        {
+            return condition switch
+            {
+                "target_in_range" => BTConditionKind.TargetInRange,
+                "health_below" => BTConditionKind.HealthBelow,
+                "can_attack" => BTConditionKind.CanAttack,
+                "is_charging" => BTConditionKind.IsCharging,
+                _ => BTConditionKind.Unknown,
+            };
+        }
+
+        /// <summary>运算符字符串 → 枚举；未知/空运算符默认 &lt;=（与旧 Compare 的缺省分支一致）。</summary>
+        internal static BTOperatorKind MapOperator(string op)
+        {
+            return op switch
+            {
+                ">" => BTOperatorKind.Gt,
+                "<" => BTOperatorKind.Lt,
+                ">=" => BTOperatorKind.Gte,
+                "<=" => BTOperatorKind.Lte,
+                "==" => BTOperatorKind.Eq,
+                "!=" => BTOperatorKind.Neq,
+                _ => BTOperatorKind.Lte,
+            };
+        }
+
+        /// <summary>条件种类读取的输入；未知条件保守返回 All。</summary>
+        private static BTInputMask InputsFor(BTConditionKind kind)
+        {
+            return kind switch
+            {
+                BTConditionKind.TargetInRange => BTInputMask.Position,
+                BTConditionKind.HealthBelow => BTInputMask.EnemyHealth,
+                BTConditionKind.CanAttack => BTInputMask.Position | BTInputMask.AttackReady,
+                BTConditionKind.IsCharging => BTInputMask.Charge,
+                _ => BTInputMask.All,
+            };
+        }
+
         public static BTCachedTree Build(BehaviorTreeDef bt)
         {
             if (bt == null || bt.Nodes == null || string.IsNullOrEmpty(bt.RootId))
@@ -339,9 +448,22 @@ namespace BattleSystemECS.Systems
                     Value = n.Value,
                     Children = childIndices,
                     PrecomputedActionEnum = n.Type == "Action" ? MapActionToEnum(n.Action ?? "") : EnemyActionType.None,
-                    AbilityId = n.AbilityId
+                    AbilityId = n.AbilityId,
+                    ConditionEnum = n.Type == "Condition" ? MapCondition(n.Condition) : BTConditionKind.Unknown,
+                    OperatorEnum = MapOperator(n.Operator ?? "<="),
                 };
             }
+
+            // 推导整棵树的输入依赖掩码：只汇总条件节点读取的输入；无条件节点的树掩码为 None
+            // （动作恒定，缓存永不失效——与旧逻辑等价，旧逻辑下这种树的每次评估结果也恒定）。
+            BTInputMask mask = BTInputMask.None;
+            foreach (var node in cached.Nodes)
+            {
+                if (node.Type == BTNodeType.Condition)
+                    mask |= InputsFor(node.ConditionEnum);
+            }
+            cached.InputMask = mask;
+            cached.InputMaskComputed = true;
 
             if (indexMap.TryGetValue(bt.RootId, out var rootIdx))
                 cached.Root = cached.Nodes[rootIdx];
