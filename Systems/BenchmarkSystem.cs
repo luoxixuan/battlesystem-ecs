@@ -138,6 +138,7 @@ namespace BattleSystemECS.Systems
         };
 
         private ComponentStore store;
+        private readonly GameConfig _injectedGameConfig;
         private BenchmarkCompositionContract _executedComposition;
         private int _executedFrames;
         private int _beginFrameCalls;
@@ -151,7 +152,15 @@ namespace BattleSystemECS.Systems
         private int _populationMax;
         private int _populationEnd;
 
-        public BenchmarkSystem(ComponentStore store) { this.store = store; }
+        public BenchmarkSystem(ComponentStore store, GameConfig gameConfig = null)
+        {
+            this.store = store;
+            _injectedGameConfig = gameConfig;
+        }
+
+        /// <summary>调用方已加载的配置优先复用（CLI 入口只加载一次），未注入时现加载。</summary>
+        private GameConfig ResolveGameConfig(ConsoleLogger logger) =>
+            _injectedGameConfig ?? GameConfigLoader.LoadConfig(logger);
 
         internal static BenchmarkScenarioDefinition GetScenarioDefinition(int mode) => mode switch
         {
@@ -332,8 +341,7 @@ namespace BattleSystemECS.Systems
             Console.WriteLine($"[BENCHMARK] Composition-Fingerprint: {_compositionFingerprint}");
 
             var logger = new ConsoleLogger();
-            var gameConfig = new GameConfig();
-            GameConfigLoader.LoadConfig(logger);
+            var gameConfig = ResolveGameConfig(logger);
 
             int playerId = 1;
             store.AddPlayer(playerId, 10f, 1f, 100f, 1, 20);
@@ -536,8 +544,7 @@ namespace BattleSystemECS.Systems
             Console.WriteLine($"\n[MICRO] EnemyAI.Update() cost breakdown: {enemyCount} enemies x {frames} frames");
 
             var logger = new ConsoleLogger();
-            var gameConfig = new GameConfig();
-            GameConfigLoader.LoadConfig(logger);
+            var gameConfig = ResolveGameConfig(logger);
 
             int playerId = 1;
             store.PlayerMaxHealth[playerId] = 200f;
@@ -630,7 +637,7 @@ namespace BattleSystemECS.Systems
             Console.WriteLine($"\n[BENCHMARK] Production FrameGraph (fixed population): {definition.EnemyCount} enemies x {definition.Frames} frames");
 
             var logger = new ConsoleLogger();
-            var gameConfig = GameConfigLoader.LoadConfig(logger);
+            var gameConfig = ResolveGameConfig(logger);
 
             int playerId = 1;
             store.AddPlayer(playerId, 10f, 1f, 100f, 1, 20);
@@ -725,7 +732,7 @@ namespace BattleSystemECS.Systems
             Console.WriteLine("\n[BENCHMARK] Full Game: 5 levels, real wave spawning, full combat pipeline");
 
             var logger = new ConsoleLogger();
-            var gameConfig = GameConfigLoader.LoadConfig(logger);
+            var gameConfig = ResolveGameConfig(logger);
             if (!definition.IsHarness)
                 ScaleBenchmarkWaves(gameConfig, BenchWaveCountMultiplier);
 
