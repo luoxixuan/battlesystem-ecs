@@ -2097,11 +2097,9 @@ namespace BattleSystemECS.Systems
                 }
             }
 
-            // Phase 3b (serial): decay armor shred duration (1 turn per frame)
-            DecayArmorShredStacks();
-
-            // Phase 3b.5 (serial): decay healing reduction duration
-            DecayHealingReduction();
+            // Phase 3b/3b.5 (serial): decay armor-shred + healing-reduction durations
+            // (fused into one O(N) pass; the two decays touch disjoint fields).
+            DecayDebuffDurations();
 
             // Phase 3c (serial): apply bleed stacks from bleed towers (Slash/Pierce type)
             if (bleedSystem != null)
@@ -2141,44 +2139,31 @@ namespace BattleSystemECS.Systems
         }
 
         /// <summary>
-        /// Decay armor shred duration by 1 turn. When duration reaches 0, clear shred stacks.
-        /// Called once per frame in the debuff phase.
+        /// Decay armor shred + healing reduction durations by 1 turn (fused single O(N) pass).
+        /// When a duration reaches 0, clear the shred stacks / reduction. Called once per
+        /// frame in the debuff phase (Phase 3b/3b.5).
         /// </summary>
-        private void DecayArmorShredStacks()
+        private void DecayDebuffDurations()
         {
             var enemyIds = store.GetCachedActiveEnemyIds();
             int count = enemyIds.Count;
             for (int i = 0; i < count; i++)
             {
                 int enemyId = enemyIds[i];
-                float duration = store.EnemyArmorShredDuration[enemyId];
-                if (duration > 0f)
+                float shredDuration = store.EnemyArmorShredDuration[enemyId];
+                if (shredDuration > 0f)
                 {
-                    store.EnemyArmorShredDuration[enemyId] = duration - 1f;
+                    store.EnemyArmorShredDuration[enemyId] = shredDuration - 1f;
                     if (store.EnemyArmorShredDuration[enemyId] <= 0f)
                     {
                         store.EnemyArmorShredStacks[enemyId] = 0f;
                         store.EnemyArmorShredDuration[enemyId] = 0f;
                     }
                 }
-            }
-        }
-
-        /// <summary>
-        /// Decay healing reduction duration by 1 turn per frame. When duration reaches 0, clear reduction.
-        /// Called once per frame in the debuff phase (Phase 3b.5), after armor shred decay.
-        /// </summary>
-        private void DecayHealingReduction()
-        {
-            var enemyIds = store.GetCachedActiveEnemyIds();
-            int count = enemyIds.Count;
-            for (int i = 0; i < count; i++)
-            {
-                int enemyId = enemyIds[i];
-                float duration = store.EnemyHealingReductionDuration[enemyId];
-                if (duration > 0f)
+                float healDuration = store.EnemyHealingReductionDuration[enemyId];
+                if (healDuration > 0f)
                 {
-                    store.EnemyHealingReductionDuration[enemyId] = duration - 1f;
+                    store.EnemyHealingReductionDuration[enemyId] = healDuration - 1f;
                     if (store.EnemyHealingReductionDuration[enemyId] <= 0f)
                     {
                         store.EnemyHealingReduction[enemyId] = 0f;
