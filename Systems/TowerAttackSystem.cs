@@ -2438,6 +2438,10 @@ namespace BattleSystemECS.Systems
                 float x = store.PositionX[enemyId], y = store.PositionY[enemyId];
                 if (!IsCellCoordinate(x) || !IsCellCoordinate(y)) { allCellCoordinates = false; continue; }
                 int cx = (int)Math.Floor(x), cy = (int)Math.Floor(y);
+                // 暂存格坐标供计数趟复用（_chainCellItems 在散布趟之前未被使用）；
+                // 任一坐标非法时本轮直接返回，残留值不会被读到。
+                _chainItemCell[i] = cx;
+                _chainCellItems[i] = cy;
                 if (cx < minX) minX = cx;
                 if (cx > maxX) maxX = cx;
                 if (cy < minY) minY = cy;
@@ -2455,9 +2459,7 @@ namespace BattleSystemECS.Systems
             Array.Clear(_chainCellStart, 0, cells + 1);
             for (int i = 0; i < count; i++)
             {
-                int enemyId = activeEnemyIds[i];
-                float x = store.PositionX[enemyId], y = store.PositionY[enemyId];
-                int cell = ((int)Math.Floor(y) - minY) * _chainCellsX + ((int)Math.Floor(x) - minX);
+                int cell = (_chainCellItems[i] - minY) * _chainCellsX + (_chainItemCell[i] - minX);
                 _chainCellStart[cell + 1]++;
                 _chainItemCell[i] = cell;
             }
