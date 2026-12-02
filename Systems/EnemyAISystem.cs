@@ -31,6 +31,15 @@ namespace BattleSystemECS.Systems
         private global::BattleSystemECS.Content.Contracts.IWaveSpawningPort _waveSpawningSystem;
 
         private int currentTurn;
+        // Round 5b — AI 决策降频（语义取舍，luo 已批准）：行为树求值每 AiTickIntervalFrames
+        // 帧跑一次，其余帧敌人沿用上次动作。移动系统每帧仍读最后动作（敌人继续按上次
+        // 动作移动），攻击冷却递减与 Update 末尾的串行收尾（派系内斗、Boss 回血、
+        // 能力/死亡/攻击事件排空、闪避执行）仍每帧跑。行为变化：敌人攻击、技能触发、
+        // 狂怒/诱饵/阶段切换/LastStand 的响应最多延迟 AiTickIntervalFrames-1 帧。
+        // 帧号取 store.CurrentFrame（BeginFrame 每帧 +1）；首调与同一帧内重复调用
+        // Update() 时照常求值（帧未推进的测试/多调路径保持旧行为）。
+        public const int AiTickIntervalFrames = 2;
+        private int _lastUpdateFrame = -1;
         // Per-turn cached fields for cache locality
         private List<int> _activeEnemyList;
         private float _playerX, _playerY;
@@ -268,7 +277,13 @@ namespace BattleSystemECS.Systems
                 }
             }
 
-            if (count < PARALLEL_MIN_ENEMIES)
+            // Round 5b — AI 降频：非决策帧跳过行为树求值段（顺序与并行两路），
+            // 只保留冷却递减（上）与串行收尾（下）。首调与帧未推进时照常求值。
+            int aiFrame = store.CurrentFrame;
+            bool aiTickDue = _lastUpdateFrame < 0 || (aiFrame % AiTickIntervalFrames) == 0 || aiFrame == _lastUpdateFrame;
+            _lastUpdateFrame = aiFrame;
+
+            if (aiTickDue && count < PARALLEL_MIN_ENEMIES)
             {
                 // Sequential — avoid Parallel.For overhead for small counts (< 2 batches)
                 EnemyAiCollectBuffer collect=_collectBuffers[0];
@@ -569,7 +584,7 @@ namespace BattleSystemECS.Systems
                     }
                 }
             }
-            else
+            else if (aiTickDue)
             {
                 Parallel.For(0, numBatches, ParallelOptionsCache.HotPath,
                     batchIdx =>

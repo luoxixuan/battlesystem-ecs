@@ -62,6 +62,26 @@ namespace BattleSystemECS.Systems
         private int[][] _towerCandidateBuffers = Array.Empty<int[]>();
         private int[] _towerCandidateCounts = Array.Empty<int>();
 
+        // Round 5a — 目标缓存（语义取舍，luo 已批准）：塔每 TargetCacheRefreshIntervalFrames
+        // 帧才重扫一次目标，其余开火帧复用缓存目标。缓存目标每发都做有效性校验
+        // （存活/射程/潜行/相位/飞行层/雾战可见/寻路贴合/视线/塔位置未变），任一失效
+        // 立即重扫；“无目标”也缓存（-1），刷新帧前不再重扫。行为变化：塔对新出现
+        // 更优目标的反应最多延迟 TargetCacheRefreshIntervalFrames-1 帧；目标死亡/
+        // 离开射程/隐身/入土时立即重选。锁塔（Lock-On）已有自有缓存，不走本缓存；
+        // 散射（ProjectileCount>1）与多重打击（MultiStrikeCount>0）需逐发用候选缓冲
+        // 选额外目标，也不走缓存路径。缓存按 towerId 索引并存塔位置，实体 id 被
+        // 回收重建到不同位置时缓存自动失效。
+        public const int TargetCacheRefreshIntervalFrames = 4;
+        private const int NoCachedTarget = -2;
+        private int[] _cachedTarget = Array.Empty<int>();
+        private int[] _cachedTargetFrame = Array.Empty<int>();
+        private float[] _cachedTowerX = Array.Empty<float>();
+        private float[] _cachedTowerY = Array.Empty<float>();
+        // 同一帧内重复调用 Update() 时缓存不生效（帧未推进时全量重扫）：生产与压测
+        // 每帧只调一次 Update，测试里帧不推进的多调路径保持旧行为。
+        private int _lastUpdateFrame = -1;
+        private bool _sameFrameUpdateCall;
+
         // 可复用双缓冲，避免热路径逐帧分配。
         private List<(int enemyId, float damage, int playerId, int towerId)>[] _damageQueue = new List<(int, float, int, int)>[2];
         private int _damageQueueIdx = 0;
@@ -166,6 +186,28 @@ namespace BattleSystemECS.Systems
                 Damage.Clear(); Dodge.Clear(); Debuff.Clear(); OnHit.Clear(); Heal.Clear(); Thorns.Clear();
                 Chain.Clear(); Splash.Clear(); Bounce.Clear(); Fragment.Clear(); CritKeys.Clear();
             }
+        }
+
+        private void EnsureTargetCacheCapacity(int towerId)
+        {
+            if (towerId < _cachedTarget.Length) return;
+            int size = Math.Max(towerId + 1, Math.Max(64, _cachedTarget.Length * 2));
+            var newTargets = new int[size];
+            var newFrames = new int[size];
+            var newX = new float[size];
+            var newY = new float[size];
+            if (_cachedTarget.Length > 0)
+            {
+                Array.Copy(_cachedTarget, newTargets, _cachedTarget.Length);
+                Array.Copy(_cachedTargetFrame, newFrames, _cachedTargetFrame.Length);
+                Array.Copy(_cachedTowerX, newX, _cachedTowerX.Length);
+                Array.Copy(_cachedTowerY, newY, _cachedTowerY.Length);
+            }
+            for (int i = _cachedTarget.Length; i < size; i++) newTargets[i] = NoCachedTarget;
+            _cachedTarget = newTargets;
+            _cachedTargetFrame = newFrames;
+            _cachedTowerX = newX;
+            _cachedTowerY = newY;
         }
 
         private TowerCollectBuffer[] _towerCollectBuffers = Array.Empty<TowerCollectBuffer>();
@@ -514,6 +556,15 @@ namespace BattleSystemECS.Systems
         {
             var activeTowerIds = store.ActiveTowerIds;
 
+            // Round 5a：同一帧内重复调用 Update() 时目标缓存不生效（见字段注释）。
+            _sameFrameUpdateCall = store.CurrentFrame == _lastUpdateFrame;
+            _lastUpdateFrame = store.CurrentFrame;
+
+            // Round 5a：目标缓存按 towerId 索引，并行段开始前一次性扩到最大塔 id，
+            // 并行段内各塔只读写自己的槽位，无共享扩容竞争。
+            for (int ci = 0; ci < activeTowerIds.Count; ci++)
+                EnsureTargetCacheCapacity(activeTowerIds[ci]);
+
             // Defensive: ensure _towerCandidateBuffers covers all towers before parallel loop.
             if (_towerCandidateBuffers.Length < activeTowerIds.Count)
             {
@@ -687,9 +738,6 @@ namespace BattleSystemECS.Systems
                 float hotZoneRangeBonus = store.TowerHotZoneRangeBonus[towerId];
                 if (hotZoneRangeBonus > 0f) range += (int)hotZoneRangeBonus;
 
-                // Spatial grid: query O(cells) instead of O(enemies) — reuse pre-allocated array
-                var candidates = _towerCandidateBuffers[ti];
-                int candidateCount = 0;
                 int effectiveRange = (int)(range * _weatherRangeMult * _dayNightRangeMult);
                 // Round 183 Direction 8 — Scorched Earth vision reduction: a ScorchedEarth
                 // corpse-effect zone (effectType=10) under this tower adds a multiplicative
@@ -703,11 +751,59 @@ namespace BattleSystemECS.Systems
                 {
                     effectiveRange = (int)(effectiveRange * (1f - visionRed));
                 }
-                store.SpatialGrid.GetEnemiesInRange(store, tx, ty, effectiveRange, candidates, ref candidateCount);
-                _towerCandidateCounts[ti] = candidateCount;
 
                 // Read tower targeting mode
                 TowerTargetingMode targetingMode = store.TowerTargetingMode[towerId];
+
+                // 每塔不变的量提到循环外：每候选重复读这些数组是纯浪费。
+                // （原在扫描分支内；Round 5a 起供缓存校验与扫描共用。）
+                bool pathHugOnly = store.TowerPathHugOnly[towerId];
+                bool towerIsAntiPhase = store.TowerIsAntiPhase[towerId];
+                bool canHitAir = store.TowerCanHitAir[towerId];
+                bool canHitGround = store.TowerCanHitGround[towerId];
+                bool requiresLOS = store.TowerRequiresLOS[towerId];
+                bool towerIsPhasing = store.TowerIsPhasing[towerId];
+                // 雾战可见性字典每候选查一次字典改成每塔查一次。
+                bool hasVision = store.TowerVisionRadius[towerId] > 0f;
+                bool[] visArray = null;
+                if (hasVision)
+                    store.TowerVisibilityByTower.TryGetValue(towerId, out visArray);
+
+                // Round 5a — 缓存目标有效性校验：逐字复刻扫描循环里的过滤器
+                // （另加射程与塔位置；塔射程/位置是每发重算的，校验用当前值）。
+                // 注意：不比较“是否最优目标”——缓存语义就是复用上次选出的目标，
+                // 更优目标出现时等刷新帧再切换。
+                bool IsCachedTargetValid(int enemyId)
+                {
+                    if (enemyId < 0 || enemyId >= ComponentStore.MAX_ENTITIES) return false;
+                    if (store.PositionX[towerId] != _cachedTowerX[towerId]
+                        || store.PositionY[towerId] != _cachedTowerY[towerId]) return false;
+                    if (!store.EnemyActive[enemyId]) return false;
+                    if (pathHugOnly && store.EnemyPathId[enemyId] < 0) return false;
+                    if (store.EnemyIsStalker[enemyId] && !store.EnemyStalkRevealed[enemyId]) return false;
+                    if (store.EnemyIsBurrowed[enemyId]) return false;
+                    if (hasVision)
+                    {
+                        bool visible = visArray != null && enemyId < visArray.Length && visArray[enemyId];
+                        if (!visible) return false;
+                    }
+                    if (store.EnemyIsPhased[enemyId] && !towerIsAntiPhase) return false;
+                    bool enemyFlying = store.EnemyIsFlying[enemyId];
+                    if (enemyFlying && !canHitAir) return false;
+                    if (!enemyFlying && !canHitGround) return false;
+                    if (requiresLOS && !towerIsPhasing)
+                    {
+                        float losTx = store.PositionX[enemyId];
+                        float losTy = store.PositionY[enemyId];
+                        if (!store.SpatialGrid.HasLineOfSight(store, towerId, tx, ty, losTx, losTy))
+                            return false;
+                    }
+                    float dx = store.PositionX[enemyId] - tx;
+                    float dy = store.PositionY[enemyId] - ty;
+                    float rangeSq = (float)effectiveRange * effectiveRange;
+                    if (dx * dx + dy * dy > rangeSq) return false;
+                    return true;
+                }
 
                 // ── Lock-On early-return: if this tower is a lock-on tower and its cached
                 //   target is still alive + still in range, skip the entire targeting loop
@@ -733,8 +829,42 @@ namespace BattleSystemECS.Systems
                         lockedValid = false; // out of range → fall through to normal selection
                     }
                 }
-                // Best target is filled either by lock-on (cached) or by the normal selection loop below
+
+                // Round 5a — 目标缓存：非锁塔、非散射/多重打击塔，在刷新帧之外复用
+                // 上次扫出的目标（-1 即“无目标”也缓存）。刷新节奏按塔槽位错开，
+                // 每帧约 1/TargetCacheRefreshIntervalFrames 的塔重扫；缓存年龄上限
+                // 同样为 TargetCacheRefreshIntervalFrames 帧（慢速塔也不至于无限陈旧）。
+                bool cacheEligible = !isLockOn
+                    && store.TowerProjectileCount[towerId] <= 1
+                    && store.TowerMultiStrikeCount[towerId] == 0;
                 int bestTarget = -1;
+                bool usedCachedTarget = false;
+                if (cacheEligible && !_sameFrameUpdateCall)
+                {
+                    int cached = _cachedTarget[towerId];
+                    if (cached != NoCachedTarget)
+                    {
+                        int frame = store.CurrentFrame;
+                        bool refreshDue = (frame + ti) % TargetCacheRefreshIntervalFrames == 0
+                            || frame - _cachedTargetFrame[towerId] >= TargetCacheRefreshIntervalFrames;
+                        if (!refreshDue && (cached == -1 || IsCachedTargetValid(cached)))
+                        {
+                            bestTarget = cached;
+                            usedCachedTarget = true;
+                            _towerCandidateCounts[ti] = 0;
+                        }
+                    }
+                }
+
+                if (!usedCachedTarget)
+                {
+                // Spatial grid: query O(cells) instead of O(enemies) — reuse pre-allocated array
+                var candidates = _towerCandidateBuffers[ti];
+                int candidateCount = 0;
+                store.SpatialGrid.GetEnemiesInRange(store, tx, ty, effectiveRange, candidates, ref candidateCount);
+                _towerCandidateCounts[ti] = candidateCount;
+
+                // Best target is filled either by lock-on (cached) or by the normal selection loop below
                 if (lockedValid)
                 {
                     // Skip targeting loop entirely — reuse cached enemy ID
@@ -766,19 +896,6 @@ namespace BattleSystemECS.Systems
                             bestScore = float.MaxValue;
                             break;
                     }
-
-                    // 每塔不变的量提到循环外：每候选重复读这些数组是纯浪费。
-                    bool pathHugOnly = store.TowerPathHugOnly[towerId];
-                    bool towerIsAntiPhase = store.TowerIsAntiPhase[towerId];
-                    bool canHitAir = store.TowerCanHitAir[towerId];
-                    bool canHitGround = store.TowerCanHitGround[towerId];
-                    bool requiresLOS = store.TowerRequiresLOS[towerId];
-                    bool towerIsPhasing = store.TowerIsPhasing[towerId];
-                    // 雾战可见性字典每候选查一次字典改成每塔查一次。
-                    bool hasVision = store.TowerVisionRadius[towerId] > 0f;
-                    bool[] visArray = null;
-                    if (hasVision)
-                        store.TowerVisibilityByTower.TryGetValue(towerId, out visArray);
 
                     for (int ci = 0; ci < candidateCount; ci++)
                     {
@@ -876,6 +993,16 @@ namespace BattleSystemECS.Systems
                     if (isLockOn && bestTarget != -1)
                     {
                         store.TowerLockedTargetId[towerId] = bestTarget;
+                    }
+                }
+
+                    // Round 5a：扫描后写缓存（锁塔不写——锁塔自有缓存；同帧重复调用不写）。
+                    if (cacheEligible && !_sameFrameUpdateCall)
+                    {
+                        _cachedTarget[towerId] = bestTarget;
+                        _cachedTargetFrame[towerId] = store.CurrentFrame;
+                        _cachedTowerX[towerId] = tx;
+                        _cachedTowerY[towerId] = ty;
                     }
                 }
 
