@@ -419,7 +419,9 @@ namespace BattleSystemECS.Systems
                 sw.Restart();
 
                 // Merged Movement + PlayerAttack in one Parallel.For
-                var activeList = store.GetAllActiveEnemyIds();
+                // 缓存活跃列表：GetAllActiveEnemyIds() 每帧 new 一个 10K 的 List（40KB Gen0），
+                // 本帧内只读且无死亡结算（Resolve 在并行循环后），用共享引用是安全的。
+                var activeList = store.GetCachedActiveEnemyIds();
                 int count = activeList.Count;
                 float px = store.PositionX[playerId];
                 float py = store.PositionY[playerId];
