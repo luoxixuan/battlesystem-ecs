@@ -17,8 +17,13 @@ namespace BattleSystemECS.Core
         /// <summary>cell 大小 = 1 格 = 1 坐标系单位，与 MapSystem 网格对齐</summary>
         private const float CellSize = 1f;
 
-        /// <summary>每个格子最多容纳的敌人数量（超出则跳过）</summary>
-        private const int CellCapacity = 16;
+        /// <summary>
+        /// 每个格子最多容纳的敌人数量（超出则跳过）。
+        /// 256 的依据：mode 2 压测 10,000 敌人挤在 90 个格子（种子 42 实测单格最多 138 个），
+        /// 160 已可零丢弃，256 再留约 85% 余量；内存 200 格 × 256 × 4B = 204.8KB，可忽略。
+        /// 仍为固定上限：极端堆叠超过 256 时照常丢弃并计入 OverflowCount，不无界增长。
+        /// </summary>
+        private const int CellCapacity = 256;
 
         /// <summary>地图宽度（gx 范围）</summary>
         private int _mapWidth = 10;
