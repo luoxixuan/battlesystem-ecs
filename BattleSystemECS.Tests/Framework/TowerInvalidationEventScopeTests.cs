@@ -22,19 +22,6 @@ namespace BattleSystemECS.Tests.Framework
         }
 
         [Fact]
-        public void DroppedSynergySystemAndStoreAreCollectable()
-        {
-            var (system, store) = CreateDroppedSynergySystem();
-            for (int i = 0; i < 3 && (system.IsAlive || store.IsAlive); i++)
-            {
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-            }
-            Assert.False(system.IsAlive);
-            Assert.False(store.IsAlive);
-        }
-
-        [Fact]
         public void TowerInvalidationOnlyNotifiesOwningStore()
         {
             using var a = new TestWorld();

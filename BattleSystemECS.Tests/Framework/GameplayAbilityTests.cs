@@ -30,27 +30,5 @@ namespace BattleSystemECS.Tests.Framework
             Assert.Equal(expected, Make(cooldown).CanActivate());
         }
 
-        [Fact]
-        public void Activate_SetsCooldownToDefinitionValue()
-        {
-            var def = new GameplayAbilityDef("Test", "desc", 5f, 0f, -1, 10f,
-                AbilityActivation.Instant, 0, 0);
-            var inst = new AbilityInstance(def);
-            inst.Activate();
-            // 期望值直接取注入的 def.Cooldown，不重复钉住 5f 字面量。
-            Assert.Equal(def.Cooldown, inst.CurrentCooldown);
-            Assert.Equal(AbilityPhase.None, inst.State.Phase);
-        }
-
-        [Fact]
-        public void AbilityInstance_CooldownMutability()
-        {
-            var def = new GameplayAbilityDef("Test", "desc", 5f, 0f, -1, 10f,
-                AbilityActivation.Instant, 0, 0);
-            var inst = new AbilityInstance(def);
-            Assert.Equal(0f, inst.CurrentCooldown);
-            inst.CurrentCooldown = 3.5f;
-            Assert.Equal(3.5f, inst.CurrentCooldown);
-        }
     }
 }

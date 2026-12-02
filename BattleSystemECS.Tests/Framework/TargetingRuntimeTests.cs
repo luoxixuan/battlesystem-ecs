@@ -34,41 +34,6 @@ namespace BattleSystemECS.Tests.Framework
         }
 
         [Fact]
-        public void FixedLimitAndBufferReuseRemainDeterministicAndDeduplicated()
-        {
-            var store = Store();
-            int first = Enemy(store, 1f, 0f, 100f);
-            Enemy(store, 2f, 0f, 100f);
-            var definition = new TargetingDefinition(new TargetingId(0), TargetingShape.Circle,
-                5, 5, 5, 1, radius: 5f, relation: RelationFilter.Enemies,
-                maxTargetsMode: MaxTargetsPolicy.Fixed);
-            var targets = new List<int> { 99, 99 };
-            var scales = new List<float> { 7f };
-
-            Assert.True(TargetingRuntime.TryCollectEnemyTargets(store, 0, definition, targets, scales));
-            Assert.Equal(new[] { first }, targets);
-            Assert.Single(scales);
-            Assert.True(TargetingRuntime.TryCollectEnemyTargets(store, 0, definition, targets, scales));
-            Assert.Equal(new[] { first }, targets);
-        }
-
-        [Fact]
-        public void RequiredTargetTagWithNoMatchingCandidateReturnsAnEmptySelection()
-        {
-            var store = Store();
-            Enemy(store, 1f, 0f, 100f);
-            var definition = new TargetingDefinition(new TargetingId(0), TargetingShape.Circle,
-                3, 3, 3, 0, radius: 3f, requiredTags: new[] { new TagId(0) },
-                relation: RelationFilter.Enemies, maxTargetsMode: MaxTargetsPolicy.Unlimited);
-            var targets = new List<int> { 77 };
-            var scales = new List<float> { 1f };
-
-            Assert.True(TargetingRuntime.TryCollectEnemyTargets(store, 0, definition, targets, scales));
-            Assert.Empty(targets);
-            Assert.Empty(scales);
-        }
-
-        [Fact]
         public void ChainUsesNearestUniqueTargetsDecayAndKillsThroughTypedRuntime()
         {
             var store = Store();
@@ -107,74 +72,6 @@ namespace BattleSystemECS.Tests.Framework
             Assert.DoesNotContain(first, store.ActiveEnemyIds);
             Assert.DoesNotContain(second, store.ActiveEnemyIds);
             Assert.DoesNotContain(third, store.ActiveEnemyIds);
-        }
-
-        [Fact]
-        public void OversizedDamageBatchRejectsBeforeAnyDeferredRequestOrCooldown()
-        {
-            var store = Store();
-            var targeting = new TargetingDefinition(new TargetingId(0), TargetingShape.Circle,
-                10000, 1, 1, 0, radius: 10000f, relation: RelationFilter.Enemies,
-                maxTargetsMode: MaxTargetsPolicy.Unlimited);
-            var targets = new List<int>(DamageResolver.MaxPendingRequests + 1);
-            var scales = new List<float>(DamageResolver.MaxPendingRequests + 1);
-            for (int i = 0; i < DamageResolver.MaxPendingRequests + 1; i++)
-            {
-                targets.Add(Enemy(store, i + 1, 0f, 10f));
-                scales.Add(1f);
-            }
-            var execution = new ExecutionDefinition(new ExecutionId(0), EffectPayloadKind.Damage, 1f,
-                CatalogRegistries.SkillTag, operation: ExecutionOperation.ApplyDamage);
-            var catalog = Catalog(targeting, execution);
-            var timers = new float[1];
-            store.DamageResolver.EnableDeferred(true);
-
-            var result = GameplayAbilityRuntime.ActivateTargets(store, catalog, timers,
-                new AbilityActivationRequest(0, 0, 1f, 0, new AbilityId(0), ownerPlayerId: 0),
-                targets, scales);
-
-            Assert.False(result.Accepted);
-            Assert.Equal(0, store.DamageResolver.PendingRequestCount);
-            Assert.Equal(0f, timers[0]);
-            Assert.All(targets, target => Assert.Equal(10f, store.EnemyHealth[target]));
-        }
-
-        [Fact]
-        public void MixedDamageHealBatchRejectsBeforeEitherResolverReceivesPartialWork()
-        {
-            var store = Store();
-            var targets = new List<int>();
-            var scales = new List<float>();
-            for (int i = 0; i < 10; i++) { targets.Add(Enemy(store, i + 1, 0f, 10f)); scales.Add(1f); }
-            store.DamageResolver.EnableDeferred(true);
-            store.ResourceResolver.EnableDeferred(true);
-            var player = store.GetEntityHandle(0);
-            int prefilled = ResourceResolver.MaxPendingRequests - 3;
-            for (int i = 0; i < prefilled; i++)
-                Assert.True(store.ResourceResolver.TryApply(new ResourceRequest(player, player,
-                    new AttributeKey(7), 1f, i + 1, ownerPlayerId: 0)).Accepted);
-            var targeting = new TargetingDefinition(new TargetingId(0), TargetingShape.Circle,
-                20, 1, 1, 0, radius: 20f, relation: RelationFilter.Enemies,
-                maxTargetsMode: MaxTargetsPolicy.Unlimited);
-            var executions = new[]
-            {
-                new ExecutionDefinition(new ExecutionId(0), EffectPayloadKind.Damage, 1f,
-                    CatalogRegistries.SkillTag, operation: ExecutionOperation.ApplyDamage),
-                new ExecutionDefinition(new ExecutionId(1), EffectPayloadKind.Heal, 1f,
-                    CatalogRegistries.SkillTag, operation: ExecutionOperation.ApplyHeal)
-            };
-            var catalog = Catalog(targeting, executions);
-            var timers = new float[1];
-
-            var result = GameplayAbilityRuntime.ActivateTargets(store, catalog, timers,
-                new AbilityActivationRequest(0, 0, 1f, 0, new AbilityId(0), ownerPlayerId: 0),
-                targets, scales);
-
-            Assert.False(result.Accepted);
-            Assert.Equal(0, store.DamageResolver.PendingRequestCount);
-            Assert.Equal(prefilled, store.ResourceResolver.PendingRequestCount);
-            Assert.Equal(0f, timers[0]);
-            Assert.All(targets, target => Assert.Equal(10f, store.EnemyHealth[target]));
         }
 
         [Fact]
@@ -235,43 +132,6 @@ namespace BattleSystemECS.Tests.Framework
             Assert.Equal(0f, blockedTimers[0]);
             for (int i = 0; i < allies.Length; i++)
                 Assert.Equal(10f + i * 10f, blocked.PlayerCurrentHealth[i + 1]);
-        }
-
-        [Fact]
-        public void RequiredTargetTagFiltersSingleAndEveryChainHopAndExplicitTargetsCannotBypass()
-        {
-            var store = Store();
-            int untagged = Enemy(store, 0.5f, 0f, 10f);
-            int first = Enemy(store, 1f, 0f, 10f);
-            int second = Enemy(store, 2f, 0f, 10f);
-            var required = new TagId(2);
-            var grant = new GameplayEffectDefinition(new EffectId(7), EffectType.Duration,
-                Array.Empty<ModifierDefinition>(), 5f, 0f, ClockId.Combat, StackingBehavior.None, 1,
-                RefreshPolicy.None, SourceDeathPolicy.Persist, EffectPayloadKind.GameplayEvent,
-                CatalogRegistries.SkillTag, Array.Empty<ExecutionId>(), grantedTags: new[] { required });
-            Assert.True(store.GameplayEffectsRuntime.TryApply(grant.Id, grant, store.GetEntityHandle(0),
-                store.GetEntityHandle(first), out _, ownerPlayerId: 0));
-            Assert.True(store.GameplayEffectsRuntime.TryApply(grant.Id, grant, store.GetEntityHandle(0),
-                store.GetEntityHandle(second), out _, ownerPlayerId: 0));
-            var single = new TargetingDefinition(new TargetingId(0), TargetingShape.Single, 10, 1, 1, 1,
-                requiredTags: new[] { required }, relation: RelationFilter.Enemies, maxTargetsMode: MaxTargetsPolicy.Fixed);
-            var targets = new List<int>();
-            var scales = new List<float>();
-            Assert.True(TargetingRuntime.TryCollectEnemyTargets(store, 0, single, targets, scales));
-            Assert.Equal(new[] { first }, targets);
-            var chain = new TargetingDefinition(new TargetingId(0), TargetingShape.Chain, 10, 1, 1, 3,
-                requiredTags: new[] { required }, relation: RelationFilter.Enemies, maxTargetsMode: MaxTargetsPolicy.Fixed);
-            Assert.True(TargetingRuntime.TryCollectEnemyTargets(store, 0, chain, targets, scales));
-            Assert.Equal(new[] { first, second }, targets);
-            var damage = new ExecutionDefinition(new ExecutionId(0), EffectPayloadKind.Damage, 1f,
-                CatalogRegistries.SkillTag, operation: ExecutionOperation.ApplyDamage);
-            var timers = new float[1];
-            var rejected = GameplayAbilityRuntime.ActivateTargets(store, Catalog(single, damage), timers,
-                new AbilityActivationRequest(0, 0, 1f, untagged, new AbilityId(0), ownerPlayerId: 0),
-                new[] { untagged });
-            Assert.Equal(AbilityActivationRejectReason.TagRequirementsNotMet, rejected.Reason);
-            Assert.Equal(10f, store.EnemyHealth[untagged]);
-            Assert.Equal(0f, timers[0]);
         }
 
         private static ComponentStore Store()

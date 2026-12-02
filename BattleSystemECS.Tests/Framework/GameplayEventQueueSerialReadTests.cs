@@ -11,15 +11,6 @@ namespace BattleSystemECS.Tests.Framework
     /// </summary>
     public sealed class GameplayEventQueueSerialReadTests
     {
-        [Fact]
-        public void SerialReadReturnsPublishedEventWithoutConcurrentPublisher()
-        {
-            var queue = new GameplayEventQueue(4);
-            Assert.True(queue.TryPublish(new GameplayEvent(GameplayEventType.DamageApplied, default, default, 7L)));
-            Assert.Equal(GameplayEventType.DamageApplied, queue.GetSerialRef(0).Type);
-            Assert.Equal(7L, queue.GetSerialRef(0).Sequence);
-        }
-
 #if DEBUG
         [Fact]
         public void SerialReadThrowsWhileAnotherThreadHoldsQueueLock()

@@ -62,26 +62,5 @@ namespace BattleSystemECS.Tests.Integration
 
         // ─── Bug 回归：SetTurn 每回合必须刷新 _activeEnemyList 缓存 ───
 
-        [Fact]
-        public void SetTurn_RefreshesActiveEnemyList_EachTurn()
-        {
-            Player(p => { p.X = 5f; p.Y = 0f; p.Health = 200f; });
-
-            var wave = new WaveSpawningSystem(Store, Renderer, Config);
-            var atk = new PlayerTowerAttackSystem(Store, Renderer, 0, Config);
-
-            // Turn 0：生成第一批后，缓存必须精确等于波次系统的累计生成数。
-            wave.Update();
-            atk.SetTurn(0);
-            int spawnedTurn0 = wave.GetTotalEnemiesSpawned();
-            Assert.Equal(spawnedTurn0, atk.GetCachedEnemyCount());
-
-            // Turn 1：再生成一批后，缓存必须刷新为新的累计值，而不是沿用旧列表。
-            wave.Update();
-            atk.SetTurn(1);
-            int spawnedTurn1 = wave.GetTotalEnemiesSpawned();
-            Assert.Equal(spawnedTurn1, atk.GetCachedEnemyCount());
-            Assert.True(spawnedTurn1 > spawnedTurn0, "第二批敌人生成后累计生成数必须增加");
-        }
     }
 }

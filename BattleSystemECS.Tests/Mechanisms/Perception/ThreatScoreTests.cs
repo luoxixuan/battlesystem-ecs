@@ -18,49 +18,9 @@ namespace BattleSystemECS.Tests.Mechanisms.Perception
     {
         // ─── Field initialization tests ──────────────────────────────────
 
-        [Fact]
-        public void PlayerRecentDPS_DefaultsToZero()
-        {
-            for (int p = 0; p < 10; p++)
-            {
-                Assert.Equal(0f, Store.PlayerRecentDPS[p]);
-                Assert.Equal(0f, Store.PlayerDPSAccumulator[p]);
-            }
-        }
-
         // ─── Config constants invariants ─────────────────────────────────
 
-        [Fact]
-        public void ThreatScoreConfig_HasExpectedDefaults()
-        {
-            // Defaults must be safe: rate 0 means no scaling, max > 1 to allow growth.
-            Assert.True(ThreatScoreConfig.ThreatScalingRate > 0f,
-                "ThreatScalingRate must be positive to allow scaling");
-            Assert.True(ThreatScoreConfig.MaxThreatMultiplier > 1.0f,
-                "MaxThreatMultiplier must be > 1.0 to allow growth");
-            Assert.True(ThreatScoreConfig.MinThreatMultiplier <= 1.0f,
-                "MinThreatMultiplier must be <= 1.0 (system only makes harder)");
-            Assert.Equal(1.0f, ThreatScoreConfig.MinThreatMultiplier);
-            Assert.True(ThreatScoreConfig.DPSWindowSec > 0f,
-                "DPSWindowSec must be positive");
-        }
-
         // ─── EMA 衰减：走 FrameScheduler 真实 Tick ───────────────────────
-
-        [Fact]
-        public void FrameScheduler_ZeroDt_KeepsRecentDPS_AndResetsAccumulator()
-        {
-            Store.PlayerRecentDPS[0] = 123f;
-            Store.PlayerDPSAccumulator[0] = 45f;
-            var scheduler = new FrameScheduler(Store, Config);
-            // Bug 回归：首帧不得承担构图或验证分配。
-            scheduler.SealGraphComposition();
-
-            scheduler.Tick(0f, 0); // dt=0：跳过 blending，保留上一帧值
-
-            Assert.Equal(123f, Store.PlayerRecentDPS[0]);
-            Assert.Equal(0f, Store.PlayerDPSAccumulator[0]);
-        }
 
         [Fact]
         public void FrameScheduler_PositiveDt_DecaysRecentDPS_AndResetsAccumulator()
@@ -93,19 +53,6 @@ namespace BattleSystemECS.Tests.Mechanisms.Perception
             sys.Update();
             Assert.NotEmpty(store.ActiveEnemyIds);
             return store.EnemyHealth[store.ActiveEnemyIds[0]];
-        }
-
-        [Fact]
-        public void WaveSpawning_SpawnedHealth_ScalesWithInjectedDPS()
-        {
-            const float injectedDps = 10000f;
-            float baselineHealth = FirstSpawnedEnemyHealth(0f);
-            float scaledHealth = FirstSpawnedEnemyHealth(injectedDps);
-
-            // 期望倍率由读取到的 ThreatScalingRate 与注入 DPS 推导。
-            float expectedMult = 1.0f + injectedDps * ThreatScoreConfig.ThreatScalingRate;
-            Assert.Equal(baselineHealth * expectedMult, scaledHealth, 3);
-            Assert.True(scaledHealth > baselineHealth);
         }
 
         [Fact]

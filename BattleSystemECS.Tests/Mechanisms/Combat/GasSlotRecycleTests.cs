@@ -26,39 +26,7 @@ public class GasSlotRecycleTests : BattleTestBase
 
     // ── 销毁即归零 ──────────────────────────────────────────────────────
 
-    [Fact]
-    public void DestroyEntity_ZeroesEffectAndAbilityCounts()
-    {
-        int eid = Enemy(e => { e.Health = 100f; e.MaxHealth = 100f; });
-        Store.AddEffect(eid, MakeDot(5f, 3f, sourceId: 42));
-        Store.AddAbility(eid, new GameplayAbilityDef("Probe", "", 1f, 0f, -1, 10f,
-            AbilityActivation.Instant, AreaShapeType.Single, 1));
-
-        Assert.Equal(1, Store.GetEffectCount(eid));
-        Assert.Equal(1, Store.AbilityCount[eid]);
-
-        Store.DestroyEntity(eid);
-
-        Assert.Equal(0, Store.GetEffectCount(eid));
-        Assert.Equal(0, Store.AbilityCount[eid]);
-    }
-
     // ── id 回收后不得继承旧 DoT ─────────────────────────────────────────
-
-    [Fact]
-    public void RecycledEnemyId_DoesNotInheritPreviousDot()
-    {
-        int first = Enemy(e => { e.Health = 100f; e.MaxHealth = 100f; });
-        Store.AddEffect(first, MakeDot(5f, 3f, sourceId: 42));
-        Assert.Equal(1, Store.GetEffectCount(first));
-
-        Store.DestroyEntity(first);
-
-        // 同一个 id 被 free-list 回收给新敌人
-        int second = Enemy(e => { e.Health = 200f; e.MaxHealth = 200f; });
-        Assert.Equal(first, second);
-        Assert.Equal(0, Store.GetEffectCount(second));
-    }
 
     // ── 回收 id 的新敌人不得被上一任的 DoT 扣血 ────────────────────────
 

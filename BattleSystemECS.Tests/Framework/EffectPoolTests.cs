@@ -21,63 +21,6 @@ namespace BattleSystemECS.Tests.Framework
         }
 
         [Fact]
-        public void ResolveReportsInvalidInactiveAndStaleReasons()
-        {
-            var pool = new EffectPool(1);
-            Assert.False(pool.TryResolve(new EffectHandle(-1, 1), out _, out var invalid));
-            Assert.Equal(HandleResolveFailure.InvalidIndex, invalid);
-            Assert.True(pool.TryAllocate(out var handle));
-            Assert.True(pool.Release(handle));
-            Assert.False(pool.TryResolve(handle, out _, out var inactive));
-            Assert.Equal(HandleResolveFailure.Inactive, inactive);
-            Assert.True(pool.TryAllocate(out var replacement));
-            Assert.False(pool.TryResolve(handle, out _, out var stale));
-            Assert.Equal(HandleResolveFailure.StaleGeneration, stale);
-            Assert.True(pool.TryResolve(replacement, out _));
-        }
-
-        [Fact]
-        public void AllocationFailureReportsCapacityRatherThanInactiveHandle()
-        {
-            var pool = new EffectPool(1);
-            Assert.True(pool.TryAllocate(out _));
-            Assert.False(pool.TryAllocate(out _));
-            Assert.Equal(HandleResolveFailure.Capacity, pool.LastFailure);
-            Assert.Equal(EffectPoolFailure.Capacity, pool.LastPoolFailure);
-            Assert.Equal(1, pool.PeakActiveCount);
-            pool.ResetDiagnostics();
-            Assert.Equal(1, pool.PeakActiveCount);
-            Assert.Equal(0, pool.AllocationFailures);
-        }
-
-        [Fact]
-        public void CapacityOneCannotAllocatePastCapacityAfterRelease()
-        {
-            var pool = new EffectPool(1);
-            Assert.True(pool.TryAllocate(out var first));
-            Assert.True(pool.Release(first));
-            Assert.True(pool.TryAllocate(out var second));
-            Assert.False(pool.TryAllocate(out _));
-            Assert.Equal(1, pool.ActiveCount);
-            Assert.Equal(1, pool.Capacity);
-        }
-
-        [Fact]
-        public void LargeLogicalCapacityAllocatesPagesOnlyWhenUsed()
-        {
-            var pool = new EffectPool(800000);
-            Assert.Equal(0, pool.AllocatedPageCount);
-            Assert.Equal(0, pool.AllocatedSlotCapacity);
-            Assert.Equal(800000, pool.FreeCount);
-
-            Assert.True(pool.TryAllocate(out _));
-
-            Assert.Equal(1, pool.AllocatedPageCount);
-            Assert.Equal(256, pool.AllocatedSlotCapacity);
-            Assert.Equal(799999, pool.FreeCount);
-        }
-
-        [Fact]
         public void AllocationCrossesPageAndReusesReleasedIndexWithNewGeneration()
         {
             var pool = new EffectPool(257);

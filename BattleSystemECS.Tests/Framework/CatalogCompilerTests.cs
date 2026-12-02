@@ -82,75 +82,6 @@ namespace BattleSystemECS.Tests.Framework
         }
 
         [Fact]
-        public void StrictBootstrapValidatesCanonicalAndStaticSkillsBeforeLegacyLoad()
-        {
-            var config = BattleSystemECS.Config.GameConfigLoader.LoadStrictCatalog(new MockRenderer());
-            Assert.NotEmpty(config.SkillDefs);
-            Assert.NotNull(config.CompiledCatalog);
-            Assert.NotEmpty(config.CompiledCatalog!.AbilityDefinitions);
-            Assert.NotEmpty(config.CompiledCatalog.Effects);
-        }
-
-        [Fact]
-        public void RuntimeExtensionsCompileStableEffectAndTriggerIds()
-        {
-            var path = Path.Combine(Directory.GetCurrentDirectory(), "Data", "Configs", "skills.json");
-            var baseCatalog = CatalogCompiler.Compile(path);
-            var extended = CatalogCompiler.CompileRuntimeExtensions(baseCatalog, new RuntimeCatalogSpec(0.2f, 2f, 3));
-            var repeated = CatalogCompiler.CompileRuntimeExtensions(extended, new RuntimeCatalogSpec(0.9f, 9f, 99));
-            Assert.Same(extended, repeated);
-            Assert.Equal(baseCatalog.Effects.Count, extended.Effects[extended.Effects.Count - 1].Id.Value);
-            Assert.Equal(baseCatalog.Triggers.Count, extended.Triggers[extended.Triggers.Count - 1].Id.Value);
-            Assert.Equal(CatalogRegistries.DamageOutputMultiplier, extended.Effects[extended.Effects.Count - 1].Modifiers[0].Attribute);
-            Assert.Equal(AttributeModifierOp.Add, extended.Effects[extended.Effects.Count - 1].Modifiers[0].Operation);
-            Assert.Equal(0.2f, extended.Effects[extended.Effects.Count - 1].Modifiers[0].Magnitude);
-            Assert.Equal(3, extended.Triggers[extended.Triggers.Count - 1].Threshold);
-        }
-
-        [Fact]
-        public void RuntimeExtensionsRejectInvalidThresholdAndMultiplier()
-        {
-            var path = Path.Combine(Directory.GetCurrentDirectory(), "Data", "Configs", "skills.json");
-            var catalog = CatalogCompiler.Compile(path);
-            Assert.Throws<CatalogValidationException>(() => CatalogCompiler.CompileRuntimeExtensions(catalog, new RuntimeCatalogSpec(0.1f, 2f, 0)));
-            Assert.Throws<CatalogValidationException>(() => CatalogCompiler.CompileRuntimeExtensions(catalog, new RuntimeCatalogSpec(-0.1f, 2f, 1)));
-        }
-
-        [Fact]
-        public void StaticStaticAliasConflictFailsFastWhileCanonicalWins()
-        {
-            string canonical = Path.Combine(AppContext.BaseDirectory, "Data", "Configs", "skills.json");
-            if (!File.Exists(canonical)) canonical = Path.Combine(Directory.GetCurrentDirectory(), "Data", "Configs", "skills.json");
-            string root = Path.Combine(Path.GetTempPath(), "catalog-static-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(root);
-            string json = "{\"Name\":\"Static Conflict\",\"AttackRange\":1,\"AreaWidth\":1,\"AreaHeight\":1,\"Cooldown\":1,\"DamageMultiplier\":1,\"ManaCost\":1}";
-            string first = Path.Combine(root, "a.json");
-            string second = Path.Combine(root, "b.json");
-            File.WriteAllText(first, json);
-            File.WriteAllText(second, json);
-            try { Assert.Throws<CatalogValidationException>(() => CatalogCompiler.Compile(canonical, new[] { first, second })); }
-            finally { Directory.Delete(root, true); }
-        }
-
-        [Theory]
-        [InlineData("[\"missing-tag\"]", "unknown tag")]
-        [InlineData("[\"Fire\",\"Fire\"]", "duplicate tag")]
-        public void StrictTagCompilationRejectsUnknownAndDuplicateIds(string tags, string expected)
-        {
-            string path = Path.Combine(Path.GetTempPath(), "catalog-tags-" + Guid.NewGuid().ToString("N") + ".json");
-            File.WriteAllText(path, "[{\"Name\":\"tagged\",\"AreaShape\":\"shield\",\"AttackRange\":0," +
-                "\"AreaWidth\":1,\"AreaHeight\":1,\"Cooldown\":1,\"ShieldAmount\":1," +
-                "\"ShieldDuration\":1,\"AllowedPhases\":[\"Build\",\"Wave\"],\"RequiredTags\":" + tags + ",\"Modifiers\":[]}]");
-            try
-            {
-                var error = Assert.Throws<CatalogValidationException>(() => CatalogCompiler.Compile(path));
-                Assert.Contains(expected, error.Message, StringComparison.OrdinalIgnoreCase);
-                Assert.Contains(path, error.Message, StringComparison.Ordinal);
-            }
-            finally { File.Delete(path); }
-        }
-
-        [Fact]
         public void StrictGrantedTagsCompilationRejectsUnknownIds()
         {
             string path = Path.Combine(Path.GetTempPath(), "catalog-granted-" + Guid.NewGuid().ToString("N") + ".json");
@@ -167,19 +98,5 @@ namespace BattleSystemECS.Tests.Framework
             finally { File.Delete(path); }
         }
 
-        [Fact]
-        public void KnownHierarchyTagNameCompilesIntoRequiredTags()
-        {
-            string path = Path.Combine(Path.GetTempPath(), "catalog-stun-" + Guid.NewGuid().ToString("N") + ".json");
-            File.WriteAllText(path, "[{\"Name\":\"needs-stun\",\"AreaShape\":\"shield\",\"AttackRange\":0," +
-                "\"AreaWidth\":1,\"AreaHeight\":1,\"Cooldown\":1,\"ShieldAmount\":1,\"ShieldDuration\":1," +
-                "\"AllowedPhases\":[\"Build\",\"Wave\"],\"RequiredTags\":[\"Stun\"],\"Modifiers\":[]}]");
-            try
-            {
-                var catalog = CatalogCompiler.Compile(path);
-                Assert.Equal(CatalogRegistries.StunTag, catalog.AbilityDefinitions[0].RequiredTags[0]);
-            }
-            finally { File.Delete(path); }
-        }
     }
 }

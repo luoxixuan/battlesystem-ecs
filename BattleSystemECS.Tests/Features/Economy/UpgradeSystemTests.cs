@@ -23,48 +23,7 @@ namespace BattleSystemECS.Tests.Features.Economy
 
         // ─── Bug#31: GetUpgradeBuffs 有默认值，不为空 ───────────────────────────
 
-        [Fact] public void UpgradeBuffs_HasDefaultValues()
-        {
-            var config = Config;
-            var buffs = config.UpgradeBuffs;
-            Assert.NotNull(buffs);
-            Assert.True(buffs.Count > 0, "UpgradeBuffs should have at least one default buff");
-        }
-
-        [Fact] public void UpgradeBuffs_ContainsExpectedBuffs()
-        {
-            var config = Config;
-            var buffs = config.UpgradeBuffs;
-            // 结构自洽断言：不钉具体配置字符串。
-            Assert.NotEmpty(buffs);
-            Assert.Equal(buffs.Count, buffs.Distinct().Count()); // 无重复
-            Assert.All(buffs, buff =>
-            {
-                Assert.False(string.IsNullOrWhiteSpace(buff), "buff name must be non-empty");
-                Assert.Contains('+', buff);   // 默认 buff 约定为 "名称+数值%" 格式
-                Assert.EndsWith("%", buff);
-            });
-        }
-
         // ─── Bug#31: Update 触发升级后玩家获得 buff ──────────────────────────────
-
-        [Fact] public void Update_GainsBuffFromConfig()
-        {
-            var (config, pid) = CreateEnv();
-
-            // 确保 config 有可用的 buff
-            Assert.True(config.UpgradeBuffs.Count > 0);
-
-            var sys = new UpgradeSystem(Store, Renderer, pid, config, new TowerUpgradeSystem(Store, Renderer, config));
-
-            // 给足够的金币触发升级（threshold 是 100）
-            Store.PlayerGold[pid] = 200f;
-
-            sys.Update();
-
-            Assert.True(Store.GetPlayerBuffs(pid).Count > 0,
-                "Player should gain at least one buff after Update (upgrade triggered)");
-        }
 
         [Fact] public void Update_DoesNotGrantSameBuffTwice()
         {

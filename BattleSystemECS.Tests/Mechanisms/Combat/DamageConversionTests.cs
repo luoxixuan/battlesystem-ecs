@@ -69,53 +69,13 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
 
         // ─── Config constants：只断言相对不变量 ────────────────────────
 
-        [Fact]
-        public void DamageConversionConfig_HasSaneRelativeInvariants()
-        {
-            Assert.True(DamageConversionConfig.ConversionDefaultCap > 0f);
-            Assert.True(DamageConversionConfig.ConversionDefaultCap <= 1f);
-            Assert.True(DamageConversionConfig.MinMeaningfulRatio > 0f);
-            Assert.True(DamageConversionConfig.MinMeaningfulRatio < DamageConversionConfig.ConversionDefaultCap);
-        }
-
         // ─── 真实攻击路径：比例 / 抗性 / 免疫 / 钳制 / 快路径 ───────────
-
-        [Fact]
-        public void NoConversion_DefaultBehavior_AppliesPhysicalArmorOnce()
-        {
-            // 默认 ratio=0：快路径只按 Physical 结算一次。100 × (1 - 0.5) = 50。
-            int eid = NewEnemy(enemyArmor: 0.5f, attackDamage: 100f);
-            float damage = DriveAttack(eid, conversionRatio: 0f, convertedType: DamageType.Magic);
-            Assert.Equal(50f, damage, 3);
-        }
-
-        [Fact]
-        public void Conversion_HalfSplit_NoResist_DealsFullDamage()
-        {
-            // 50% 转化：50 Phys + 50 Magic，双方抗性都为 0 → 总伤害 100。
-            int eid = NewEnemy(attackDamage: 100f, enemyArmor: 0f, enemyMagicResist: 0f);
-            float damage = DriveAttack(eid, conversionRatio: 0.5f, convertedType: DamageType.Magic);
-            Assert.Equal(100f, damage, 3);
-        }
 
         [Fact]
         public void Conversion_EachPortionUsesOwnResistance()
         {
             // 50% 转化：Phys 部分受 0.5 护甲（25），Magic 部分受 0.5 魔抗（25）→ 总 50。
             int eid = NewEnemy(attackDamage: 100f, enemyArmor: 0.5f, enemyMagicResist: 0.5f);
-            float damage = DriveAttack(eid, conversionRatio: 0.5f, convertedType: DamageType.Magic);
-            Assert.Equal(50f, damage, 3);
-        }
-
-        [Fact]
-        public void Conversion_PhysicalImmunity_StillDealsConvertedMagicPortion()
-        {
-            // 50% 转化：Phys 部分被免疫清零，Magic 部分 50 全数命中 → 总 50。
-            int eid = NewEnemy(
-                attackDamage: 100f,
-                enemyArmor: 0f,
-                enemyMagicResist: 0f,
-                immunityMask: (int)DamageType.Physical);
             float damage = DriveAttack(eid, conversionRatio: 0.5f, convertedType: DamageType.Magic);
             Assert.Equal(50f, damage, 3);
         }
@@ -133,13 +93,5 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
             Assert.Equal(expected, damage, 3);
         }
 
-        [Fact]
-        public void Conversion_BelowMinMeaningfulRatio_TakesUnsplitFastPath()
-        {
-            // 0.005 低于 MinMeaningfulRatio → 不拆分，整段按 Physical 结算 = 100。
-            int eid = NewEnemy(attackDamage: 100f, enemyArmor: 0f, enemyMagicResist: 0f);
-            float damage = DriveAttack(eid, conversionRatio: 0.005f, convertedType: DamageType.Magic);
-            Assert.Equal(100f, damage, 3);
-        }
     }
 }

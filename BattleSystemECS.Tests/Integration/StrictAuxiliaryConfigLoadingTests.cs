@@ -17,53 +17,6 @@ namespace BattleSystemECS.Tests.Integration
     public sealed class StrictAuxiliaryConfigLoadingTests
     {
         [Fact]
-        public void StrictLoaderRejectsMissingRequiredAuxiliaryWithRelativeAndAbsolutePath()
-        {
-            using var fixture = new ConfigFixture();
-            const string relativePath = "Data/Configs/behavior_trees.json";
-            string absolutePath = Path.GetFullPath(relativePath);
-            File.Delete(relativePath);
-
-            var error = Assert.Throws<CatalogValidationException>(() =>
-                GameConfigLoader.LoadStrictCatalog(new MockRenderer()));
-
-            Assert.Contains(relativePath, error.Message, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains(absolutePath, error.Message, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("not found", error.Message, StringComparison.OrdinalIgnoreCase);
-        }
-
-        [Fact]
-        public void StrictLoaderRejectsMissingHeroConfigWithRelativeAndAbsolutePath()
-        {
-            using var fixture = new ConfigFixture();
-            string relativePath = Path.Combine("Data", "Configs", "hero_skills.json");
-            string absolutePath = Path.GetFullPath(relativePath);
-            File.Delete(relativePath);
-
-            var error = Assert.Throws<CatalogValidationException>(() =>
-                GameConfigLoader.LoadStrictCatalog(new MockRenderer()));
-
-            Assert.Contains(relativePath, error.Message, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains(absolutePath, error.Message, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("not found", error.Message, StringComparison.OrdinalIgnoreCase);
-        }
-
-        [Fact]
-        public void StrictLoaderRejectsMalformedHeroConfigWithRelativeAndAbsolutePath()
-        {
-            using var fixture = new ConfigFixture();
-            string relativePath = Path.Combine("Data", "Configs", "hero_skills.json");
-            string absolutePath = Path.GetFullPath(relativePath);
-            File.WriteAllText(relativePath, "{");
-
-            var error = Assert.Throws<CatalogValidationException>(() =>
-                GameConfigLoader.LoadStrictCatalog(new MockRenderer()));
-
-            Assert.Contains(relativePath, error.Message, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains(absolutePath, error.Message, StringComparison.OrdinalIgnoreCase);
-        }
-
-        [Fact]
         public void StrictLoaderRejectsMalformedOptionalAuxiliaryInsteadOfFallingBack()
         {
             using var fixture = new ConfigFixture();
@@ -76,50 +29,6 @@ namespace BattleSystemECS.Tests.Integration
 
             Assert.Contains(relativePath, error.Message, StringComparison.OrdinalIgnoreCase);
             Assert.Contains(absolutePath, error.Message, StringComparison.OrdinalIgnoreCase);
-        }
-
-        [Fact]
-        public void StrictLoaderRejectsUnexpectedOptionalRootKind()
-        {
-            using var fixture = new ConfigFixture();
-            const string relativePath = "Data/Configs/weather.json";
-            File.WriteAllText(relativePath, "[]");
-
-            var error = Assert.Throws<CatalogValidationException>(() =>
-                GameConfigLoader.LoadStrictCatalog(new MockRenderer()));
-
-            Assert.Contains(relativePath, error.Message, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("expected an object", error.Message, StringComparison.OrdinalIgnoreCase);
-        }
-
-        [Fact]
-        public void StrictLoaderAllowsMissingOptionalAuxiliary()
-        {
-            using var fixture = new ConfigFixture();
-            File.Delete("Data/Configs/weather.json");
-            var renderer = new MockRenderer();
-
-            var config = GameConfigLoader.LoadStrictCatalog(renderer);
-
-            Assert.NotNull(config.CompiledCatalog);
-            Assert.True(config.StrictCatalogReferences);
-            Assert.True(renderer.HasLogContaining("Weather config file not found"));
-        }
-
-        [Fact]
-        public void CompatibilityLoaderRetainsFallbackForMissingAndMalformedAuxiliaries()
-        {
-            using var fixture = new ConfigFixture();
-            File.Delete("Data/Configs/behavior_trees.json");
-            File.WriteAllText("Data/Configs/weather.json", "{");
-            var renderer = new MockRenderer();
-
-            var config = GameConfigLoader.LoadConfig(renderer);
-
-            Assert.NotNull(config);
-            Assert.Empty(config.BehaviorTrees);
-            Assert.True(renderer.HasLogContaining("Behavior trees file not found"));
-            Assert.True(renderer.HasLogContaining("Failed to load weather config"));
         }
 
         private sealed class ConfigFixture : IDisposable

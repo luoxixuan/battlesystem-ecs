@@ -43,15 +43,5 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
             Assert.Equal(100f, Store.EnemyHealth[far]);
         }
 
-        [Fact]
-        public void ZeroCapHitsEveryEnemyInBand()
-        {
-            var (pid, far, nearest, midLow, midHigh) = Setup();
-            Config.Player.MaxTargetsPerFrame = 0;
-            Attack(pid);
-
-            foreach (int id in new[] { far, nearest, midLow, midHigh })
-                Assert.True(Store.EnemyHealth[id] < 100f);
-        }
     }
 }

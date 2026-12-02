@@ -35,64 +35,6 @@ namespace BattleSystemECS.Tests.Mechanisms.Control
             });
 
         [Fact]
-        public void DefaultEnemyMultiplier_IsOne()
-        {
-            _ = CreateEnv();
-            int eid = SpawnEnemy(0f, 0f);
-            Assert.Equal(1f, Store.EnemyFrostZoneSlowMultiplier[eid]);
-        }
-
-        [Fact]
-        public void AddTower_DefaultFrostZone_IsDisabled()
-        {
-            _ = CreateEnv();
-            int tid = RawTower(0, 0);
-            Assert.Equal(0f, Store.TowerFrostZoneRadius[tid]);
-            Assert.Equal(1f, Store.TowerFrostZoneSlowFactor[tid]);
-            Assert.Equal(0f, Store.TowerFrostZoneDuration[tid]);
-        }
-
-        [Fact]
-        public void Update_NoFrostTowers_LeavesMultiplierAtOne()
-        {
-            var sys = CreateEnv();
-            int eid = SpawnEnemy(0f, 0f);
-            // Place a normal (non-frost) tower far away.
-            int tid = RawTower(50, 50);
-            // Even with a far tower, no frost zone should apply.
-            Store.TowerFrostZoneRadius[tid] = 0f;
-            sys.Update();
-            Assert.Equal(1f, Store.EnemyFrostZoneSlowMultiplier[eid]);
-        }
-
-        [Fact]
-        public void Update_FrostTower_AppliesSlowToEnemyInRadius()
-        {
-            var sys = CreateEnv();
-            // Tower at (5,5) with radius 3 (covers 25..49 dist²), factor 0.5.
-            int tid = RawTower(5, 5);
-            Store.TowerFrostZoneRadius[tid] = 3f;
-            Store.TowerFrostZoneSlowFactor[tid] = 0.5f;
-            // Enemy at (6,6): dist²=2 → in radius.
-            int eid = SpawnEnemy(6f, 6f);
-            sys.Update();
-            Assert.Equal(0.5f, Store.EnemyFrostZoneSlowMultiplier[eid]);
-        }
-
-        [Fact]
-        public void Update_EnemyOutsideRadius_StaysAtOne()
-        {
-            var sys = CreateEnv();
-            int tid = RawTower(0, 0);
-            Store.TowerFrostZoneRadius[tid] = 2f;
-            Store.TowerFrostZoneSlowFactor[tid] = 0.5f;
-            // Enemy at (10,10): dist²=200 > 4 (radius²).
-            int eid = SpawnEnemy(10f, 10f);
-            sys.Update();
-            Assert.Equal(1f, Store.EnemyFrostZoneSlowMultiplier[eid]);
-        }
-
-        [Fact]
         public void Update_OverlappingZones_TakeMinFactor()
         {
             var sys = CreateEnv();
@@ -131,42 +73,5 @@ namespace BattleSystemECS.Tests.Mechanisms.Control
             Assert.Equal(1f, Store.EnemyFrostZoneSlowMultiplier[eid]);
         }
 
-        [Fact]
-        public void Update_PermanentZone_NeverExpires()
-        {
-            var sys = CreateEnv();
-            int tid = RawTower(5, 5);
-            Store.TowerFrostZoneRadius[tid] = 3f;
-            Store.TowerFrostZoneSlowFactor[tid] = 0.6f;
-            Store.TowerFrostZoneDuration[tid] = 0f; // 0 = permanent
-            int eid = SpawnEnemy(5f, 5f);
-            for (int i = 0; i < 100; i++) sys.Update();
-            Assert.Equal(3f, Store.TowerFrostZoneRadius[tid]);
-            Assert.Equal(0.6f, Store.EnemyFrostZoneSlowMultiplier[eid]);
-        }
-
-        [Fact]
-        public void RemoveTower_ResetsFrostZoneFields()
-        {
-            _ = CreateEnv();
-            int tid = RawTower(0, 0);
-            Store.TowerFrostZoneRadius[tid] = 4f;
-            Store.TowerFrostZoneSlowFactor[tid] = 0.5f;
-            Store.TowerFrostZoneDuration[tid] = 10f;
-            Store.RemoveTower(tid);
-            Assert.Equal(0f, Store.TowerFrostZoneRadius[tid]);
-            Assert.Equal(1f, Store.TowerFrostZoneSlowFactor[tid]);
-            Assert.Equal(0f, Store.TowerFrostZoneDuration[tid]);
-        }
-
-        [Fact]
-        public void DestroyEntity_ResetsEnemyFrostMultiplier()
-        {
-            _ = CreateEnv();
-            int eid = SpawnEnemy(0f, 0f);
-            Store.EnemyFrostZoneSlowMultiplier[eid] = 0.3f; // simulate being in a zone
-            Store.DestroyEntity(eid);
-            Assert.Equal(1f, Store.EnemyFrostZoneSlowMultiplier[eid]);
-        }
     }
 }

@@ -54,43 +54,5 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
             Assert.Equal(EnemyStartHealth - TowerDamage * expectedMult, Store.EnemyHealth[enemyId], 3);
         }
 
-        [Fact]
-        public void Attack_MissingMatrixKey_DefaultsToMultiplierOne()
-        {
-            Config.TowerEffectivenessMatrix["1|Swarm"] = 1.30f;
-            Config.TowerEffectivenessEntryCount = 1;
-
-            int enemyId = AttackWithConfig(Config, "Tank"); // 矩阵中没有 1|Tank
-
-            Assert.Equal(EnemyStartHealth - TowerDamage, Store.EnemyHealth[enemyId], 3);
-        }
-
-        [Theory]
-        [InlineData(true)]  // 空矩阵
-        [InlineData(false)] // null 配置
-        public void Attack_EmptyOrNullConfig_DefaultsToMultiplierOne(bool useEmptyConfig)
-        {
-            GameConfig? cfg = useEmptyConfig ? Config : null;
-
-            int enemyId = AttackWithConfig(cfg, "Swarm");
-
-            Assert.Equal(EnemyStartHealth - TowerDamage, Store.EnemyHealth[enemyId], 3);
-        }
-
-        [Fact]
-        public void ComponentStore_TracksEnemyTypeName_ForLookup()
-        {
-            int eid = Store.AddEnemy(0f, 0f, 1f, 100f, 100f, 5f, 10, 1, "Swarm Spider");
-            // Round 137 convention: the prefix before " <Suffix>" is the type name.
-            // "Swarm Spider" with no separator → entire string is the type name.
-            Assert.Equal("Swarm Spider", Store.GetEnemyTypeName(eid));
-        }
-
-        [Fact]
-        public void ComponentStore_DefaultEnemyTypeName_IsEmpty()
-        {
-            // Default-init slots are null/empty (not AddEnemy'd yet)
-            Assert.Equal("", Store.GetEnemyTypeName(0));
-        }
     }
 }

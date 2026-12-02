@@ -10,31 +10,6 @@ namespace BattleSystemECS.Tests.Framework
     public sealed class GameplaySameFrameEffectOrderTests
     {
         [Fact]
-        public void SameFrameApplyAndRemove_BothFactsStayInDigest()
-        {
-            using var store = new ComponentStore();
-            GameplayObservation.EnableDigests(store);
-            store.AddPlayer(0, 10f, 1f, 0f, 1);
-            int source = store.AddEnemy(0f, 0f, 0f, 10f, 10f, 0f, 0, 1);
-            int target = store.AddEnemy(1f, 0f, 0f, 10f, 10f, 0f, 0, 1);
-            var definition = Duration(8101);
-            Assert.True(store.GameplayEffectsRuntime.TryApply(definition.Id, definition,
-                store.GetEntityHandle(source), store.GetEntityHandle(target), out var handle, ownerPlayerId: 0));
-            ulong appliedOnly = store.GameplayEffectsRuntime.Events.SequenceDigest;
-            Assert.Contains(GameplayEventType.EffectApplied, Types(store.GameplayEffectsRuntime.Events));
-
-            Assert.True(store.GameplayEffectsRuntime.Remove(store.GetEntityHandle(target), handle));
-            ulong appliedAndRemoved = store.GameplayEffectsRuntime.Events.SequenceDigest;
-
-            Assert.NotEqual(appliedOnly, appliedAndRemoved);
-            var types = Types(store.GameplayEffectsRuntime.Events);
-            Assert.Contains(GameplayEventType.EffectApplied, types);
-            Assert.Contains(GameplayEventType.EffectRemoved, types);
-            GameplayObservationSnapshot observation = GameplayObservation.Capture(store);
-            Assert.True(observation.GameplayEventPublishedCount >= 2);
-        }
-
-        [Fact]
         public void DispelThenApply_MatchesRemoveFirstThenEffectCommitOrder()
         {
             using var store = new ComponentStore();

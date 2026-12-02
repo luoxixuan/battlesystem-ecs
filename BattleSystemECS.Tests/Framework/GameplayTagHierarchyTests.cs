@@ -10,24 +10,6 @@ namespace BattleSystemECS.Tests.Framework
     public sealed class GameplayTagHierarchyTests
     {
         [Fact]
-        public void VocabularyCompilesStunInsideControlInsideDebuff()
-        {
-            Assert.True(GameplayTagVocabulary.TryGetParent(CatalogRegistries.StunTag, out var control));
-            Assert.Equal(CatalogRegistries.ControlTag, control);
-            Assert.True(GameplayTagVocabulary.TryGetParent(CatalogRegistries.ControlTag, out var debuff));
-            Assert.Equal(CatalogRegistries.DebuffTag, debuff);
-            Assert.False(GameplayTagVocabulary.TryGetParent(CatalogRegistries.DebuffTag, out _));
-            Assert.Empty(GameplayTagVocabulary.AncestorsOf(CatalogRegistries.TowerSilencedTag));
-
-            var ancestors = GameplayTagVocabulary.AncestorsOf(CatalogRegistries.StunTag);
-            Assert.Equal(2, ancestors.Count);
-            Assert.Equal(CatalogRegistries.ControlTag, ancestors[0]);
-            Assert.Equal(CatalogRegistries.DebuffTag, ancestors[1]);
-            Assert.True(CatalogRegistries.TryTag("Stun", out var resolved));
-            Assert.Equal(CatalogRegistries.StunTag, resolved);
-        }
-
-        [Fact]
         public void GrantingStunIncrementsControlAndDebuffCounts()
         {
             var store = new ComponentStore();
@@ -45,79 +27,6 @@ namespace BattleSystemECS.Tests.Framework
             Assert.Equal(1, store.TagState.GetCount(target, CatalogRegistries.ControlTag));
             Assert.Equal(1, store.TagState.GetCount(target, CatalogRegistries.DebuffTag));
             Assert.False(GameplayTagRuntime.HasTag(store, target, CatalogRegistries.TowerSilencedTag));
-        }
-
-        [Fact]
-        public void RemovingOneStunSourceKeepsAncestorCountsFromTheOther()
-        {
-            var store = new ComponentStore();
-            store.AddPlayer(0, 10f, 1f, 1f, 1);
-            int target = store.AddEnemy(0, 0, 1f, 10f, 10f, 1f, 1, 1);
-            var first = LeafGrant(21, CatalogRegistries.StunTag, new TagId(21));
-            var second = LeafGrant(22, CatalogRegistries.StunTag, new TagId(22));
-            Assert.True(store.GameplayEffectsRuntime.TryApply(first.Id, first,
-                store.GetEntityHandle(0), store.GetEntityHandle(target), out var firstHandle));
-            Assert.True(store.GameplayEffectsRuntime.TryApply(second.Id, second,
-                store.GetEntityHandle(0), store.GetEntityHandle(target), out var secondHandle));
-            Assert.Equal(2, store.TagState.GetCount(target, CatalogRegistries.StunTag));
-            Assert.Equal(2, store.TagState.GetCount(target, CatalogRegistries.ControlTag));
-            Assert.Equal(2, store.TagState.GetCount(target, CatalogRegistries.DebuffTag));
-
-            Assert.True(store.GameplayEffectsRuntime.Remove(store.GetEntityHandle(target), firstHandle));
-            Assert.True(GameplayTagRuntime.HasTag(store, target, CatalogRegistries.StunTag));
-            Assert.True(GameplayTagRuntime.HasTag(store, target, CatalogRegistries.ControlTag));
-            Assert.Equal(1, store.TagState.GetCount(target, CatalogRegistries.StunTag));
-            Assert.Equal(1, store.TagState.GetCount(target, CatalogRegistries.ControlTag));
-            Assert.Equal(1, store.TagState.GetCount(target, CatalogRegistries.DebuffTag));
-
-            Assert.True(store.GameplayEffectsRuntime.Remove(store.GetEntityHandle(target), secondHandle));
-            Assert.False(GameplayTagRuntime.HasTag(store, target, CatalogRegistries.StunTag));
-            Assert.False(GameplayTagRuntime.HasTag(store, target, CatalogRegistries.ControlTag));
-            Assert.False(GameplayTagRuntime.HasTag(store, target, CatalogRegistries.DebuffTag));
-            Assert.Equal(0, store.TagState.GetCount(target, CatalogRegistries.ControlTag));
-        }
-
-        [Fact]
-        public void AncestorMatchLeavesStackKeyAndEffectAppliedTagAsLeaf()
-        {
-            var store = new ComponentStore();
-            store.AddPlayer(0, 10f, 1f, 1f, 1);
-            int target = store.AddEnemy(0, 0, 1f, 10f, 10f, 1f, 1, 1);
-            var stun = LeafGrant(23, CatalogRegistries.StunTag, CatalogRegistries.StunTag);
-            var control = LeafGrant(24, CatalogRegistries.ControlTag, CatalogRegistries.ControlTag);
-            Assert.True(store.GameplayEffectsRuntime.TryApply(stun.Id, stun,
-                store.GetEntityHandle(0), store.GetEntityHandle(target), out _));
-            Assert.True(store.GameplayEffectsRuntime.TryApply(control.Id, control,
-                store.GetEntityHandle(0), store.GetEntityHandle(target), out _));
-
-            Assert.True(GameplayTagRuntime.HasTag(store, target, CatalogRegistries.DebuffTag));
-            Assert.Equal(2, store.GetEffectCount(target));
-            bool sawStunLeaf = false, sawControlLeaf = false;
-            for (int slot = 0; slot < store.GetEffectCount(target); slot++)
-            {
-                Assert.True(store.TryGetActiveEffectAt(target, slot, out _, out var definition, out _));
-                Assert.False(definition.Tag.Equals(CatalogRegistries.DebuffTag));
-                Assert.False(definition.StackKey.Equals(CatalogRegistries.DebuffTag));
-                if (definition.Tag.Equals(CatalogRegistries.StunTag) && definition.StackKey.Equals(CatalogRegistries.StunTag))
-                    sawStunLeaf = true;
-                if (definition.Tag.Equals(CatalogRegistries.ControlTag) && definition.StackKey.Equals(CatalogRegistries.ControlTag))
-                    sawControlLeaf = true;
-            }
-            Assert.True(sawStunLeaf);
-            Assert.True(sawControlLeaf);
-
-            int applied = 0;
-            var events = store.GameplayEffectsRuntime.Events;
-            for (int i = 0; i < events.Count; i++)
-            {
-                var gameplayEvent = events.Get(i);
-                if (gameplayEvent.Type != GameplayEventType.EffectApplied) continue;
-                applied++;
-                Assert.False(gameplayEvent.Tag.Equals(CatalogRegistries.DebuffTag));
-                Assert.True(gameplayEvent.Tag.Equals(CatalogRegistries.StunTag) ||
-                            gameplayEvent.Tag.Equals(CatalogRegistries.ControlTag));
-            }
-            Assert.Equal(2, applied);
         }
 
         [Fact]

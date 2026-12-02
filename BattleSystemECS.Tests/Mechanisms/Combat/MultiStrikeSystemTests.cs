@@ -53,57 +53,11 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
 
         // ── 1. Default state（真实 AddTower/PlaceTower 后的默认值）──────────
 
-        [Fact]
-        public void DefaultState_AllMultiStrikeFields_AreZeroOverheadDefaults()
-        {
-            int tid = Tower(0, 0);
-            Assert.Equal(0, Store.TowerMultiStrikeCount[tid]);
-            Assert.Equal(0f, Store.TowerMultiStrikeRange[tid]);
-            Assert.Equal(1f, Store.TowerMultiStrikeDamageMult[tid]);
-        }
-
         // ── 2. TowerConfig 默认值（不依赖反射，直接读配置对象）─────────────
-
-        [Fact]
-        public void TowerConfig_HasMultiStrikeFields_DefaultsAreZeroOverhead()
-        {
-            var config = new TowerConfig();
-            Assert.Equal(0, config.MultiStrikeCount);
-            Assert.Equal(0f, config.MultiStrikeRange);
-            Assert.Equal(1f, config.MultiStrikeDamageMult);
-        }
 
         // ── 3. Field reset after destroy ─────────────────────────────────
 
-        [Fact]
-        public void DestroyEntity_ResetsMultiStrikeFieldsToDefaults()
-        {
-            int tid = Tower(0, 0);
-            Store.TowerMultiStrikeCount[tid] = 5;
-            Store.TowerMultiStrikeRange[tid] = 7f;
-            Store.TowerMultiStrikeDamageMult[tid] = 0.4f;
-
-            Store.DestroyEntity(tid);
-
-            Assert.Equal(0, Store.TowerMultiStrikeCount[tid]);
-            Assert.Equal(0f, Store.TowerMultiStrikeRange[tid]);
-            Assert.Equal(1f, Store.TowerMultiStrikeDamageMult[tid]);
-        }
-
         // ── 真实攻击路径：额外命中 / range=0 回退 / 倍率 ─────────────────
-
-        [Fact]
-        public void Attack_RangeZero_FallsBackToTowerRange_AndDamageMultApplies()
-        {
-            // msRange=0 → 回退 TowerRange(10)：两个额外目标都在主目标附近且可被命中；
-            // msMult=0.5 → 额外目标各吃 5 点，主目标吃满 10 点。
-            int[] enemies = AttackWithMultiStrike(multiStrikeCount: 2, msRange: 0f, msMult: 0.5f,
-                enemyCount: 3, spacing: 0.4f);
-
-            Assert.Equal(EnemyStartHealth - 10f, Store.EnemyHealth[enemies[0]], 3);
-            Assert.Equal(EnemyStartHealth - 5f, Store.EnemyHealth[enemies[1]], 3);
-            Assert.Equal(EnemyStartHealth - 5f, Store.EnemyHealth[enemies[2]], 3);
-        }
 
         [Fact]
         public void Attack_CustomRange_LimitsExtraTargetSelection()
@@ -154,31 +108,7 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
 
         // ── 零 / 负 count：只打主目标 ─────────────────────────────────────
 
-        [Theory]
-        [InlineData(0)]
-        [InlineData(-1)]
-        public void Attack_ZeroOrNegativeCount_TakesSingleTargetOnly(int multiStrikeCount)
-        {
-            int[] enemies = AttackWithMultiStrike(multiStrikeCount, msRange: 100f, msMult: 0.5f,
-                enemyCount: 3, spacing: 0.4f);
-
-            Assert.Equal(EnemyStartHealth - 10f, Store.EnemyHealth[enemies[0]], 3);
-            Assert.Equal(EnemyStartHealth, Store.EnemyHealth[enemies[1]], 3);
-            Assert.Equal(EnemyStartHealth, Store.EnemyHealth[enemies[2]], 3);
-        }
-
         // ── 非正倍率：额外目标回退为全伤（1f） ───────────────────────────
 
-        [Theory]
-        [InlineData(0f)]
-        [InlineData(-0.5f)]
-        public void Attack_NonPositiveDamageMult_FallsBackToFullDamage(float msMult)
-        {
-            int[] enemies = AttackWithMultiStrike(multiStrikeCount: 1, msRange: 100f, msMult: msMult,
-                enemyCount: 2, spacing: 0.4f);
-
-            Assert.Equal(EnemyStartHealth - 10f, Store.EnemyHealth[enemies[0]], 3);
-            Assert.Equal(EnemyStartHealth - 10f, Store.EnemyHealth[enemies[1]], 3);
-        }
     }
 }

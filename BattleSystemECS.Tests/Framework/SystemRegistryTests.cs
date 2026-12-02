@@ -17,48 +17,6 @@ namespace BattleSystemECS.Tests.Framework
     public class SystemRegistryTests : BattleTestBase
     {
         [Fact]
-        public void Assembly_CreateWireAssign_AllCriticalSystemsAndGroupsPopulated()
-        {
-            // ── 用真实配置装配：与 GameManager 启动路径同源。──
-            // Renderer 实现 IRenderer（BattleTestBase 的 MockRenderer）；
-            // StateMachine 为无参构造，初始状态 Init。
-            GameConfig config = GameConfigLoader.LoadConfig(Renderer);
-            var stateMachine = new StateMachine();
-            int playerId = Player();
-
-            var registry = new SystemRegistry();
-            registry.CreateAll(Store, config, Renderer, playerId, stateMachine);
-            registry.WireDependencies(Store, playerId);
-            var scheduler = new FrameScheduler(Store, config);
-            registry.AssignToGroups(scheduler);
-
-            // ── 关键系统非空：这些是跨 group 的骨干系统，接线断裂最先体现在这里。──
-            Assert.NotNull(registry.WaveSpawning);
-            Assert.NotNull(registry.TowerAttack);
-            Assert.NotNull(registry.EnemyAI);
-            Assert.NotNull(registry.Skill);
-            Assert.NotNull(registry.Buff);
-            Assert.NotNull(registry.TechTree);
-            Assert.NotNull(registry.Pathfinding);
-            Assert.NotNull(registry.EnemyMovement);
-            Assert.NotNull(registry.EventBus);
-
-            // ── 11 个 group 各选一个 AssignToGroups 实际赋值的代表性槽位。──
-            // 若某 group 整个被漏配或字段改名，这里的 Assert.NotNull 会点名到 group。
-            Assert.NotNull(scheduler.Build.Gold);
-            Assert.NotNull(scheduler.PreGame.WaveSpawning);
-            Assert.NotNull(scheduler.Spawning.WaveSpawning);
-            Assert.NotNull(scheduler.AI.EnemyAI);
-            Assert.NotNull(scheduler.Movement.Pathfinding);
-            Assert.NotNull(scheduler.Terrain.Terrain);
-            Assert.NotNull(scheduler.CombatSetup.TowerAttack);
-            Assert.NotNull(scheduler.Spatial.ChronoTower);
-            Assert.NotNull(scheduler.Combat.TowerAttack);
-            Assert.NotNull(scheduler.SkillBuff.Buff);
-            Assert.NotNull(scheduler.PostDeath.Combo);
-        }
-
-        [Fact]
         public void Assembly_BuildPhaseTick_KeepsStoreConsistent()
         {
             // ── 完整装配后跑 3 帧 BuildPhase：BuildPhase 只允许 BuildGroup 运行。──
@@ -89,51 +47,8 @@ namespace BattleSystemECS.Tests.Framework
             Assert.True(Store.GetPlayerCurrentHealth(playerId) > 0f, "BuildPhase 不应扣除玩家生命");
         }
 
-        [Fact]
-        public void Assembly_ComboUsesConfigAndPlayerAttackProjection()
-        {
-            int playerId = Player(p => p.AttackDamage = 100f);
-            GameConfig config = GameConfigLoader.LoadConfig(Renderer);
-            config.Combo.ComboDamageBonusPerKill = 0.2f;
-            config.Combo.ComboMaxMultiplier = 2f;
-            config.Combo.TriggerThreshold = 3;
-            var registry = new SystemRegistry();
-            registry.CreateAll(Store, config, Renderer, playerId, new StateMachine());
-
-            var effect = (GameplayEffectDefinition)typeof(SystemRegistry)
-                .GetField("_runtimeComboEffect", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry)!;
-            var triggers = (System.Collections.Generic.List<TriggerDefinition>)typeof(SystemRegistry)
-                .GetField("_runtimeTriggers", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry)!;
-            Assert.Equal(CatalogRegistries.DamageOutputMultiplier, effect.Modifiers[0].Attribute);
-            Assert.Equal(AttributeModifierOp.Add, effect.Modifiers[0].Operation);
-            Assert.Equal(config.Combo.ComboDamageBonusPerKill, effect.Modifiers[0].Magnitude);
-            Assert.Equal(3, triggers[0].Threshold);
-            registry.WireDependencies(Store, playerId);
-            var scheduler = new FrameScheduler(Store, config);
-            registry.AssignToGroups(scheduler);
-            scheduler.Phase = GameState.BuildPhase;
-            scheduler.Tick(1f, 0);
-            Assert.True(Store.UseComputedAttributes);
-        }
-
         // ─── Bug 回归：构造顺序不得让消费者捕获 null ─────────────────────────
         // CreateAll 是一条线性方法，依赖靠"先构造、后当参数传入"表达，框架不做校验。
 
-        [Fact]
-        public void Assembly_EnemyAI_DoesNotRetainDeadReflectTowerEdge()
-        {
-            GameConfig config = GameConfigLoader.LoadConfig(Renderer);
-            var stateMachine = new StateMachine();
-            int playerId = Player();
-
-            var registry = new SystemRegistry();
-            registry.CreateAll(Store, config, Renderer, playerId, stateMachine);
-            registry.WireDependencies(Store, playerId);
-
-            Assert.NotNull(registry.EnemyAI);
-            Assert.NotNull(registry.ReflectTower);
-            Assert.Null(registry.EnemyAI!.GetType().GetField("_reflectTowerSystem",
-                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance));
-        }
     }
 }

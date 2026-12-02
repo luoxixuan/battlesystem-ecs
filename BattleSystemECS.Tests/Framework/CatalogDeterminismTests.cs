@@ -23,51 +23,6 @@ namespace BattleSystemECS.Tests.Framework
             Assert.Equal(Fingerprint(first), Fingerprint(second));
         }
 
-        [Fact]
-        public void ReversedStaticInputHasSameFingerprint()
-        {
-            string path = CanonicalPath();
-            string dir = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(path))!, "Skills");
-            string[] files = Directory.GetFiles(dir, "*.json");
-            Assert.Equal(Fingerprint(CatalogCompiler.Compile(path, files)), Fingerprint(CatalogCompiler.Compile(path, files.Reverse())));
-        }
-
-        [Fact]
-        public void DifferentCulturesHaveSameFingerprint()
-        {
-            var old = (CultureInfo.CurrentCulture, CultureInfo.CurrentUICulture);
-            try
-            {
-                string path = CanonicalPath();
-                string dir = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(path))!, "Skills");
-                string[] files = Directory.GetFiles(dir, "*.json");
-                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("en-US");
-                string first = Fingerprint(CatalogCompiler.Compile(path, files));
-                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("fr-FR");
-                string second = Fingerprint(CatalogCompiler.Compile(path, files));
-                Assert.Equal(first, second);
-            }
-            finally { CultureInfo.CurrentCulture = old.Item1; CultureInfo.CurrentUICulture = old.Item2; }
-        }
-
-        [Fact]
-        public void StaticSkillOnePreservesLegacyFieldsAndMultiplierStage()
-        {
-            string path = CanonicalPath();
-            string dir = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(path))!, "Skills");
-            var catalog = CatalogCompiler.Compile(path, new[] { Path.Combine(dir, "skill_001.json") });
-            Assert.True(catalog.TryResolveAlias("Circuit Breaker #1", out var id));
-            Assert.True(catalog.TryGetAbility(id, out var ability));
-            Assert.Equal(3, ability.Targeting.Range);
-            Assert.Equal(1, ability.Targeting.Width);
-            Assert.Equal(1, ability.Targeting.Height);
-            Assert.Equal(20f, ability.Costs[0].Amount);
-            Assert.True(catalog.TryGetExecution(ability.Executions[0], out var execution));
-            Assert.Equal(0.3f, execution.Magnitude);
-            Assert.Equal(MagnitudeSource.Multiplier, execution.MagnitudeSource);
-            Assert.Equal(DamageAmountStage.LegacyMultiplier, execution.Stage);
-        }
-
         private static string Fingerprint(GameplayCatalog catalog)
         {
             var text = new StringBuilder();

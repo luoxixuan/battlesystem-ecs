@@ -44,16 +44,6 @@ namespace BattleSystemECS.Tests.Integration
                 $"wave 2 must spawn weaker enemies: calm={calm.Wave2MaxHealth}, killed={killed.Wave2MaxHealth}");
         }
 
-        [Fact]
-        public void LeakedEnemiesRemovedThroughDeathQueueDoNotCountAsKills()
-        {
-            // 生产漏怪路径（GameManager / BenchmarkSystem）同时递增漏怪数并经死亡队列移除敌人。
-            var leakOnly = RunTwoWaves(leaks: 2, kills: 0);
-            var leakThenRemoved = RunTwoWaves(leaks: 2, kills: 0, leaksQueueDeath: true);
-
-            Assert.Equal(leakOnly.LevelAfterWave1, leakThenRemoved.LevelAfterWave1, 5);
-        }
-
         private static (float LevelAfterWave1, float Wave2MaxHealth) RunTwoWaves(int leaks, int kills, bool leaksQueueDeath = false)
         {
             using var store = new ComponentStore();

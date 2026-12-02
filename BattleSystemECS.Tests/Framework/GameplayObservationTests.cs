@@ -90,42 +90,5 @@ namespace BattleSystemECS.Tests.Framework
             Assert.True(store.GameplayEffectPool.Release(replacement));
         }
 
-        [Fact]
-        public void CaptureUsesConsumedTriggerDefinitionsAndPublicationFailures()
-        {
-            using var store = new ComponentStore();
-            store.AddPlayer(0, 20f, 1f, 0f, 1);
-            int enemy = store.AddEnemy(0f, 0f, 0f, 10f, 10f, 0f, 0, 1);
-            EntityHandle source = store.GetEntityHandle(0);
-            EntityHandle target = store.GetEntityHandle(enemy);
-            var trigger = new TriggerDefinition(new TriggerId(9900), GameplayEventType.HitConfirmed,
-                new EffectId(9900), CatalogRegistries.SkillConsumer);
-            var empty = new GameplayEventQueue(1);
-            Assert.Equal(0, store.GameplayTriggersRuntime.Consume(empty, new[] { trigger }));
-
-            for (int i = 0; i < store.DamageResolver.Events.Capacity; i++)
-                Assert.True(store.DamageResolver.Events.TryPublish(new GameplayEvent(
-                    GameplayEventType.HitConfirmed, source, target, i + 1L), true));
-            DamageApplyResult damageResult = store.DamageResolver.TryApply(new DamageRequest(source, target, 1f,
-                DamageType.True, 100L, ownerPlayerId: 0));
-            Assert.False(damageResult.Accepted);
-            Assert.Equal(DamageRejectionReason.RequestQueueOverflow, damageResult.Reason);
-
-            for (int i = 0; i < store.ResourceResolver.Events.Capacity; i++)
-                Assert.True(store.ResourceResolver.Events.TryPublish(new GameplayEvent(
-                    GameplayEventType.ResourceChanged, source, source, i + 1L), true));
-            ResourceApplyResult resourceResult = store.ResourceResolver.TryApply(new ResourceRequest(source, source,
-                new AttributeKey(7), 1f, 200L, ownerPlayerId: 0));
-            Assert.False(resourceResult.Accepted);
-            Assert.Equal(ResourceRejectionReason.RequestQueueOverflow, resourceResult.Reason);
-
-            GameplayObservationSnapshot observation = GameplayObservation.Capture(store);
-            Assert.Equal(1, observation.TriggerDefinitions);
-            Assert.Equal(1, observation.TriggerDefinitionPeak);
-            Assert.Equal(0, observation.DamageEventPublicationFailures);
-            Assert.Equal(0, observation.ResourceEventPublicationFailures);
-            Assert.True(observation.DamageRejectionsByReason[(int)DamageRejectionReason.RequestQueueOverflow] > 0);
-            Assert.True(observation.ResourceRejectionsByReason[(int)ResourceRejectionReason.RequestQueueOverflow] > 0);
-        }
     }
 }

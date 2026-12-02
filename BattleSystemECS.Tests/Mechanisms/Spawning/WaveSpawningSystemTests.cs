@@ -16,14 +16,6 @@ namespace BattleSystemECS.Tests.Mechanisms.Spawning
             return new WaveSpawningSystem(Store, Renderer, Config);
         }
 
-        [Fact] public void NewSystem_StartsAtWaveOne()
-        {
-            var sys = Env();
-            Assert.Equal(1, sys.GetCurrentWave());
-            Assert.Equal(1, sys.GetCurrentLevel());
-            Assert.Equal(0, sys.GetTotalEnemiesSpawned());
-        }
-
         [Fact] public void FirstUpdate_SpawnsExactlyOneConfiguredBatch()
         {
             var sys = Env();

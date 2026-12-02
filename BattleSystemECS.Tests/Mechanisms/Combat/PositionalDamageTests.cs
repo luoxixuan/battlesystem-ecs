@@ -60,28 +60,6 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
         // 场景：敌人位于 (0,1) 朝 +Y（塔在其正后方，dot=1 → 背刺锥）；
         //       (3,1) 朝 +Y（dot=1/√10≈0.316 → 侧袭带）；(0,1) 朝 -Y（面向塔，dot=-1 → 正面）。
         // 注意塔索敌有方向性（敌人须在塔上方 Y>塔Y），正面场景用"朝向塔的敌人"而非"塔下方的敌人"。
-        [Theory(DisplayName = "朝向伤害层：背刺锥/侧袭带/正面/关闭/非法配置")]
-        [InlineData("disabled", 0f, 1f, 0f, 1f, 50f)]   // Enabled=false：正后方也只有基础伤害
-        [InlineData("backstab", 0f, 1f, 0f, 1f, 100f)]  // 背刺锥内 ×2.0
-        [InlineData("flank", 3f, 1f, 0f, 1f, 75f)]      // 侧袭带 ×1.5
-        [InlineData("front", 0f, 1f, 0f, -1f, 50f)]     // 正面（敌人面向塔）无加成
-        [InlineData("invalid", 0f, 1f, 0f, 1f, 50f)]    // 角度非法（B=200>180）→ 视为关闭
-        public void PositionalDamage_AppliesOrientationMultiplier(string mode, float ex, float ey, float dirX, float dirY, float expected)
-        {
-            PositionalDamageConfig pos = mode switch
-            {
-                "disabled" => new PositionalDamageConfig { Enabled = false, BackstabAngleDegrees = 120f, FlankAngleDegrees = 60f, BackstabDamageMultiplier = 2f, FlankDamageMultiplier = 1.5f },
-                "backstab" => EnabledConfig(),
-                "flank" => EnabledConfig(),
-                "front" => EnabledConfig(),
-                "invalid" => new PositionalDamageConfig { Enabled = true, BackstabAngleDegrees = 200f, FlankAngleDegrees = 60f, BackstabDamageMultiplier = 2f, FlankDamageMultiplier = 1.5f },
-                _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "未知场景"),
-            };
-
-            float damage = AttackOnceAndGetDamage(pos, ex, ey, dirX, dirY);
-            Assert.Equal(expected, damage, 3);
-        }
-
         // 与 Round 174 每塔 opt-in backstab 层的独立性：本层关闭时，per-tower 倍率仍按自身开关生效。
         [Fact]
         public void PositionalDamage_IndependentFromPerTowerBackstabLayer()

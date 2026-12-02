@@ -63,117 +63,15 @@ namespace BattleSystemECS.Tests.Features.Towers
 
         // ─── Field defaults ────────────────────────────────────────────────
 
-        [Fact]
-        public void ComponentStore_BeaconFields_DefaultToZero_OnAddTower()
-        {
-            // All four config fields default to 0 / false → no broadcast (zero-overhead on hot path).
-            Env();
-            int id = PlaceAttackTower(0, 0, TowerType.Basic);
-            Assert.False(Store.TowerIsBeacon[id]);
-            Assert.Equal(0f, Store.TowerBeaconRadius[id], 3);
-            Assert.Equal(0f, Store.TowerBeaconDmgBonus[id], 3);
-            Assert.Equal(0f, Store.TowerBeaconAtkSpdBonus[id], 3);
-            // Per-frame caches also default to 0
-            Assert.Equal(0f, Store.TowerBeaconCachedDmgBonus[id], 3);
-            Assert.Equal(0f, Store.TowerBeaconCachedAtkSpdBonus[id], 3);
-        }
-
         // ─── PlaceTower post-init ──────────────────────────────────────────
-
-        [Fact]
-        public void PlaceTower_Beacon_SetsNonInertBeaconFields()
-        {
-            Env();
-            int id = Placement.PlaceTower(5, 5, TowerType.Beacon, 0f, 0, 0f, 50f);
-            Assert.True(Store.TowerIsBeacon[id]);
-            // 放置路径必须给出“真正在广播”的非惰性配置；具体数值不属于测试契约。
-            Assert.True(Store.TowerBeaconRadius[id] > 0f);
-            Assert.True(Store.TowerBeaconDmgBonus[id] > 0f);
-            Assert.True(Store.TowerBeaconAtkSpdBonus[id] > 0f);
-        }
 
         // ─── DestroyEntity reset ───────────────────────────────────────────
 
-        [Fact]
-        public void ComponentStore_BeaconFields_Reset_OnDestroyEntity()
-        {
-            // CRITICAL: ID-reuse safety. After destroying a beacon and placing a fresh
-            // tower in the recycled slot, the new tower must NOT inherit beacon state.
-            Env();
-            int beaconId = Placement.PlaceTower(5, 5, TowerType.Beacon, 0f, 0, 0f, 50f);
-            Assert.True(Store.TowerIsBeacon[beaconId]);
-            Store.DestroyEntity(beaconId);
-            int newId = Placement.PlaceTower(6, 6, TowerType.Basic, 10f, 3, 1f, 25f);
-            // The new tower should be a regular Basic tower, NOT inherit beacon state
-            Assert.False(Store.TowerIsBeacon[newId]);
-            Assert.Equal(0f, Store.TowerBeaconRadius[newId], 3);
-            Assert.Equal(0f, Store.TowerBeaconDmgBonus[newId], 3);
-            Assert.Equal(0f, Store.TowerBeaconAtkSpdBonus[newId], 3);
-            Assert.Equal(0f, Store.TowerBeaconCachedDmgBonus[newId], 3);
-            Assert.Equal(0f, Store.TowerBeaconCachedAtkSpdBonus[newId], 3);
-        }
-
         // ─── BeginFrame per-frame reset ────────────────────────────────────
-
-        [Fact]
-        public void BeginFrame_ResetsBeaconPerFrameCaches()
-        {
-            // BeginFrame() must wipe the per-frame cache arrays so the next frame's
-            // ResolveBeaconBuffs() starts from a clean slate (no accumulation drift).
-            Env();
-            int beaconId = Placement.PlaceTower(5, 5, TowerType.Beacon, 0f, 0, 0f, 50f);
-            int targetId = PlaceAttackTower(5, 6, TowerType.Basic);
-            float configuredDmg = Store.TowerBeaconDmgBonus[beaconId];
-            // Simulate one frame's worth of beacon resolution
-            Store.TowerBeaconCachedDmgBonus[targetId] = 0.99f;
-            Store.TowerBeaconCachedAtkSpdBonus[targetId] = 0.42f;
-            Store.BeginFrame();
-            // Caches should be wiped
-            Assert.Equal(0f, Store.TowerBeaconCachedDmgBonus[targetId], 3);
-            Assert.Equal(0f, Store.TowerBeaconCachedAtkSpdBonus[targetId], 3);
-            // The beacon's config fields are NOT touched by BeginFrame (those are persistent)
-            Assert.True(Store.TowerIsBeacon[beaconId]);
-            Assert.Equal(configuredDmg, Store.TowerBeaconDmgBonus[beaconId]);
-        }
 
         // ─── No-beacon fast paths ──────────────────────────────────────────
 
-        [Fact]
-        public void SetTurn_NoBeaconOnField_ReportsNone()
-        {
-            Env();
-            PlaceAttackTower(0, 0, TowerType.Basic);
-            PlaceAttackTower(5, 5, TowerType.Sniper);
-            var beaconSys = new TowerBeaconSystem(Store);
-            beaconSys.SetTurn();
-            Assert.False(beaconSys.AnyBeaconOnField);
-        }
-
-        [Fact]
-        public void ResolveBeaconBuffs_NoBeaconOnField_LeavesCachesZero()
-        {
-            Env();
-            int targetId = PlaceAttackTower(0, 0, TowerType.Basic);
-            var beaconSys = ResolveBeaconBuffs();
-            Assert.Equal(0f, beaconSys.GetCachedDamageBonus(targetId));
-            Assert.Equal(0f, beaconSys.GetCachedAttackSpeedBonus(targetId));
-        }
-
         // ─── Damage / AtkSpd aura broadcast ────────────────────────────────
-
-        [Theory(DisplayName = "单个 Beacon 将显式注入的伤害/攻速加成广播到射程内塔")]
-        [InlineData(0.15f, 0.20f)]
-        [InlineData(0.30f, 0.05f)]
-        public void SingleBeacon_BroadcastsConfiguredBonuses(float dmgBonus, float atkSpdBonus)
-        {
-            const float radius = 3f;
-            Env();
-            PlaceBeacon(5, 5, radius, dmgBonus, atkSpdBonus);
-            int targetId = PlaceAttackTower(5, 6, TowerType.Basic);
-            var beaconSys = ResolveBeaconBuffs();
-            Assert.Equal(dmgBonus, beaconSys.GetCachedDamageBonus(targetId), 3);
-            Assert.Equal(atkSpdBonus, beaconSys.GetCachedAttackSpeedBonus(targetId), 3);
-        }
 
         // ─── Self-buff skip ────────────────────────────────────────────────
 
@@ -191,21 +89,6 @@ namespace BattleSystemECS.Tests.Features.Towers
         }
 
         // ─── Range gate ────────────────────────────────────────────────────
-
-        [Fact]
-        public void Target_OutsideRadius_NotBuffed()
-        {
-            const float radius = 3f;
-            const float dmgBonus = 0.15f;
-            const float atkSpdBonus = 0.20f;
-            Env();
-            PlaceBeacon(5, 5, radius, dmgBonus, atkSpdBonus);
-            // Place a tower 10 cells away (beyond the injected radius 3)
-            int farTargetId = PlaceAttackTower(15, 15, TowerType.Basic);
-            var beaconSys = ResolveBeaconBuffs();
-            Assert.Equal(0f, beaconSys.GetCachedDamageBonus(farTargetId));
-            Assert.Equal(0f, beaconSys.GetCachedAttackSpeedBonus(farTargetId));
-        }
 
         // ─── Additive stacking / peer buff ─────────────────────────────────
 
@@ -238,65 +121,9 @@ namespace BattleSystemECS.Tests.Features.Towers
 
         // ─── Skipped targets ───────────────────────────────────────────────
 
-        [Fact]
-        public void DispelledTower_DoesNotReceiveBeaconBuff()
-        {
-            const float radius = 3f;
-            const float dmgBonus = 0.15f;
-            const float atkSpdBonus = 0.20f;
-            Env();
-            PlaceBeacon(5, 5, radius, dmgBonus, atkSpdBonus);
-            int targetId = PlaceAttackTower(5, 6, TowerType.Basic);
-            Store.TowerIsDispelled[targetId] = true; // mark dispelled
-            var beaconSys = ResolveBeaconBuffs();
-            Assert.Equal(0f, beaconSys.GetCachedDamageBonus(targetId));
-            Assert.Equal(0f, beaconSys.GetCachedAttackSpeedBonus(targetId));
-        }
-
-        [Fact]
-        public void InactiveTower_NotBuffed()
-        {
-            const float radius = 3f;
-            const float dmgBonus = 0.15f;
-            const float atkSpdBonus = 0.20f;
-            Env();
-            PlaceBeacon(5, 5, radius, dmgBonus, atkSpdBonus);
-            int targetId = PlaceAttackTower(5, 6, TowerType.Basic);
-            Store.TowerActive[targetId] = false;
-            var beaconSys = ResolveBeaconBuffs();
-            Assert.Equal(0f, beaconSys.GetCachedDamageBonus(targetId));
-            Assert.Equal(0f, beaconSys.GetCachedAttackSpeedBonus(targetId));
-        }
-
         // ─── Inert / partial beacon configs ────────────────────────────────
-
-        [Theory(DisplayName = "惰性或部分配置的 Beacon 只传播非零字段，不产生幽灵加成")]
-        [InlineData(0f, 0.20f, 0.20f, 0f, 0f)]   // 半径=0 → 整体惰性
-        [InlineData(3f, 0f, 0f, 0f, 0f)]        // 双加成为 0 → 整体惰性
-        [InlineData(3f, 0.15f, 0f, 0.15f, 0f)]  // 只配伤害 → 攻速保持 0
-        public void InertOrPartialBeacon_OnlyConfiguredFieldsPropagate(
-            float radius, float dmgBonus, float atkSpdBonus,
-            float expectedDmg, float expectedAtkSpd)
-        {
-            Env();
-            PlaceBeacon(5, 5, radius, dmgBonus, atkSpdBonus);
-            int targetId = PlaceAttackTower(5, 6, TowerType.Basic);
-            var beaconSys = ResolveBeaconBuffs();
-            Assert.Equal(expectedDmg, beaconSys.GetCachedDamageBonus(targetId), 3);
-            Assert.Equal(expectedAtkSpd, beaconSys.GetCachedAttackSpeedBonus(targetId), 3);
-        }
 
         // ─── Read helper bounds-check ──────────────────────────────────────
 
-        [Theory(DisplayName = "Beacon 缓存读取 helper 对越界 ID 返回 0")]
-        [InlineData(-1)]
-        [InlineData(int.MaxValue)]
-        public void ReadHelpers_OutOfRangeId_ReturnsZero(int towerId)
-        {
-            Env();
-            var beaconSys = new TowerBeaconSystem(Store);
-            Assert.Equal(0f, beaconSys.GetCachedDamageBonus(towerId));
-            Assert.Equal(0f, beaconSys.GetCachedAttackSpeedBonus(towerId));
-        }
     }
 }

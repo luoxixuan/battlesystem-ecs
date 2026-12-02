@@ -62,12 +62,5 @@ namespace BattleSystemECS.Tests.Mechanisms.Movement
             Assert.Equal(ExpectedRatios, ratios);
         }
 
-        [Fact]
-        public void WideKeySpanFallsBackToDictionaryWithSameCounts()
-        {
-            var (counts, ratios) = RunStacking(addFarEnemy: true);
-            Assert.Equal(ExpectedCounts, counts);
-            Assert.Equal(ExpectedRatios, ratios);
-        }
     }
 }

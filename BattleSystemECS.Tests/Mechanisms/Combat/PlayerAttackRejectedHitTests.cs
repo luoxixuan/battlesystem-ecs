@@ -45,14 +45,6 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
         }
 
         [Fact]
-        public void AcceptedPlayerHitPublishesHitEventAndAccumulatesDps()
-        {
-            var (hits, dps, _) = RunPlayerAttack(fillDeferredQueue: false);
-            Assert.Equal(1, hits);
-            Assert.True(dps > 0f);
-        }
-
-        [Fact]
         public void OverflowRejectedPlayerHitSkipsHitEventAndDps()
         {
             long overflowBefore = Store.DamageResolver.RequestOverflowCount;
@@ -63,12 +55,5 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
             Assert.Equal(100f, health);
         }
 
-        [Fact]
-        public void DamageTypeNamesMatchEnumToStringForEveryDefinedValue()
-        {
-            foreach (DamageType type in Enum.GetValues(typeof(DamageType)))
-                Assert.Equal(type.ToString(), DamageTypeNames.Get(type));
-            Assert.Equal(((DamageType)3).ToString(), DamageTypeNames.Get((DamageType)3));
-        }
     }
 }

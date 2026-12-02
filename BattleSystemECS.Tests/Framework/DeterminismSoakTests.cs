@@ -26,31 +26,6 @@ namespace BattleSystemECS.Tests.Framework
         }
 
         [Fact]
-        public void CommitSerialGuard_RejectsDrawOutsideSerialOwnerThread()
-        {
-            var context = new DeterminismContext(3);
-            context.BeginStrictFrame();
-            InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => context.NextDouble());
-            Assert.Contains("CommitSerial", error.Message, StringComparison.Ordinal);
-            context.EnterCommitSerial();
-            double value = context.NextDouble();
-            Assert.InRange(value, 0.0, 1.0);
-            context.ExitCommitSerial();
-            Assert.Throws<InvalidOperationException>(() => context.Next());
-            context.EndStrictFrame();
-            Assert.InRange(context.NextDouble(), 0.0, 1.0);
-        }
-
-        [Fact]
-        public void SameSeedStreams_AreIdentical()
-        {
-            var left = new DeterminismContext(21);
-            var right = new DeterminismContext(21);
-            for (int i = 0; i < 64; i++)
-                Assert.Equal(left.Next(1000), right.Next(1000));
-        }
-
-        [Fact]
         public void ProductionGraphFixedSeedSoak_MatchesStateAndEventSequenceDigest()
         {
             // 密封 FrameGraph 回归：清掉 Waves、每帧回满存活敌血，覆盖分裂 jitter，

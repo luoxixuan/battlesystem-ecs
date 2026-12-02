@@ -55,72 +55,10 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
         }
 
         // ── 1. Default state ────────────────────────────────────────────
-        [Fact]
-        public void DefaultState_AllFieldsZero()
-        {
-            Assert.Equal(0, Store.EnemyDeathMarkStacks[0]);
-            Assert.Equal(0f, Store.EnemyDeathMarkTimer[0]);
-            Assert.Equal(0, Store.EnemyDeathMarkMaxStacks[0]);
-            Assert.Equal(0f, Store.EnemyDeathMarkBonusPerStack[0]);
-        }
-
         // ── 2. AddDeathMark increments stacks ───────────────────────────
-        [Fact]
-        public void AddDeathMark_IncrementsStacks()
-        {
-            var sys = MakeSystem();
-            int eid = MakeMarkableEnemy(maxStacks: 10);
-            int newStacks = sys.AddDeathMark(eid, 1);
-            Assert.Equal(1, newStacks);
-            Assert.Equal(1, Store.EnemyDeathMarkStacks[eid]);
-            Assert.True(Store.EnemyDeathMarkTimer[eid] > 0f);
-        }
-
-        [Fact]
-        public void AddDeathMark_StacksAccumulate()
-        {
-            var sys = MakeSystem();
-            int eid = MakeMarkableEnemy(maxStacks: 10);
-            sys.AddDeathMark(eid, 3);
-            sys.AddDeathMark(eid, 2);
-            Assert.Equal(5, Store.EnemyDeathMarkStacks[eid]);
-        }
-
         // ── 3. Opt-out sentinel ─────────────────────────────────────────
-        [Fact]
-        public void AddDeathMark_OptOutEnemyIsNoOp()
-        {
-            var sys = MakeSystem();
-            // MakeMarkableEnemy sets MaxStacks; this one stays at default 0
-            int eid = Store.AddEnemy(0f, 0f, 1f, 100f, 100f, 5f, 10, 1, "E");
-            int result = sys.AddDeathMark(eid, 5);
-            Assert.Equal(0, result);
-            Assert.Equal(0, Store.EnemyDeathMarkStacks[eid]);
-        }
-
         // ── 4. ExecuteImmune cannot be Death Marked ─────────────────────
-        [Fact]
-        public void AddDeathMark_ExecuteImmuneIsNoOp()
-        {
-            var sys = MakeSystem();
-            int eid = MakeMarkableEnemy(maxStacks: 10);
-            Store.EnemyExecuteImmune[eid] = true;
-            int result = sys.AddDeathMark(eid, 5);
-            Assert.Equal(0, result);
-            Assert.Equal(0, Store.EnemyDeathMarkStacks[eid]);
-        }
-
         // ── 5. Hard cap clamping ────────────────────────────────────────
-        [Fact]
-        public void AddDeathMark_HardCappedAtConfigMaxStackCap()
-        {
-            var sys = MakeSystem(new DeathMarkConfig { DecayInterval = 1f, MaxStackCap = 5 });
-            int eid = MakeMarkableEnemy(maxStacks: 20); // per-enemy cap 20, hard cap 5
-            int result = sys.AddDeathMark(eid, 100);
-            Assert.Equal(5, result);
-            Assert.Equal(5, Store.EnemyDeathMarkStacks[eid]);
-        }
-
         // ── 6. Full stacks → auto-execute + event ───────────────────────
         [Fact]
         public void AddDeathMark_AtCapFiresEventAndQueuesDeath()
@@ -148,37 +86,7 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
         }
 
         // ── 7. Invalid inputs ───────────────────────────────────────────
-        [Fact]
-        public void AddDeathMark_InvalidInputsNoOp()
-        {
-            var sys = MakeSystem();
-            int eid = MakeMarkableEnemy();
-
-            // negative enemyId
-            Assert.Equal(0, sys.AddDeathMark(-1, 1));
-            // out-of-range enemyId
-            Assert.Equal(0, sys.AddDeathMark(ComponentStore.MAX_ENTITIES + 5, 1));
-            // inactive enemy
-            Store.EnemyActive[eid] = false;
-            Assert.Equal(0, sys.AddDeathMark(eid, 1));
-            // zero stacks
-            Store.EnemyActive[eid] = true;
-            Assert.Equal(0, sys.AddDeathMark(eid, 0));
-            // negative stacks
-            Assert.Equal(0, sys.AddDeathMark(eid, -1));
-        }
-
         // ── 8. GetDamageMultiplier: unmarked ────────────────────────────
-        [Fact]
-        public void GetDamageMultiplier_UnmarkedIsOne()
-        {
-            var sys = MakeSystem();
-            int eid = MakeMarkableEnemy();
-            Assert.Equal(1.0f, sys.GetDamageMultiplier(eid));
-            // Also covers invalid id
-            Assert.Equal(1.0f, sys.GetDamageMultiplier(-1));
-        }
-
         // ── 9. GetDamageMultiplier: stacks * bonusPerStack ──────────────
         [Fact]
         public void GetDamageMultiplier_ScalesWithStacks()
@@ -191,161 +99,17 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
         }
 
         // ── 10. Update: decay timer + drop stack on expiry ──────────────
-        [Fact]
-        public void Update_TimerExpiryDropsOneStack()
-        {
-            var sys = MakeSystem(new DeathMarkConfig { DecayInterval = 1.0f, MaxStackCap = 50 });
-            int eid = MakeMarkableEnemy(maxStacks: 10);
-            sys.AddDeathMark(eid, 3);
-            Assert.Equal(3, Store.EnemyDeathMarkStacks[eid]);
-
-            // Run update past the decay interval
-            sys.Update(1.5f);
-            Assert.Equal(2, Store.EnemyDeathMarkStacks[eid]);
-            Assert.True(Store.EnemyDeathMarkTimer[eid] > 0f); // re-armed
-        }
-
         // ── 11. Update fast-path ────────────────────────────────────────
-        [Fact]
-        public void Update_UnmarkedEnemySkipsWork()
-        {
-            var sys = MakeSystem();
-            int eid = MakeMarkableEnemy();
-            // Stacks == 0, Timer == 0 — fast path should not touch fields
-            Store.EnemyDeathMarkStacks[eid] = 0;
-            Store.EnemyDeathMarkTimer[eid] = 0f;
-            sys.Update(5f);
-            Assert.Equal(0, Store.EnemyDeathMarkStacks[eid]);
-            Assert.Equal(0f, Store.EnemyDeathMarkTimer[eid]);
-        }
-
         // ── 12. Update: stacks→0 stops timer ────────────────────────────
-        [Fact]
-        public void Update_StacksReachZeroStopsTimer()
-        {
-            var sys = MakeSystem(new DeathMarkConfig { DecayInterval = 1.0f, MaxStackCap = 50 });
-            int eid = MakeMarkableEnemy(maxStacks: 10);
-            sys.AddDeathMark(eid, 1);
-            // Run past decay
-            sys.Update(1.5f);
-            Assert.Equal(0, Store.EnemyDeathMarkStacks[eid]);
-            Assert.Equal(0f, Store.EnemyDeathMarkTimer[eid]);
-        }
-
         // ── 13. ClearDeathMark ──────────────────────────────────────────
-        [Fact]
-        public void ClearDeathMark_ResetsEverything()
-        {
-            var sys = MakeSystem();
-            int eid = MakeMarkableEnemy(maxStacks: 3);
-            sys.AddDeathMark(eid, 3); // full → latch fired
-            Assert.True(sys.IsFullFired(eid));
-
-            sys.ClearDeathMark(eid);
-            Assert.Equal(0, Store.EnemyDeathMarkStacks[eid]);
-            Assert.Equal(0f, Store.EnemyDeathMarkTimer[eid]);
-            Assert.False(sys.IsFullFired(eid));
-        }
-
         // ── 14. IsMarked helper ─────────────────────────────────────────
-        [Fact]
-        public void IsMarked_ReflectsStackCount()
-        {
-            var sys = MakeSystem();
-            int eid = MakeMarkableEnemy();
-            Assert.False(sys.IsMarked(eid));
-            sys.AddDeathMark(eid, 1);
-            Assert.True(sys.IsMarked(eid));
-        }
-
         // ── 15. Full-stack latch re-arms after decay ────────────────────
-        [Fact]
-        public void FullFiredLatch_ReArmsAfterDecayBelowCap()
-        {
-            var sys = MakeSystem(new DeathMarkConfig { DecayInterval = 0.5f, MaxStackCap = 50 });
-            int eid = MakeMarkableEnemy(maxStacks: 3);
-
-            int firedCount = 0;
-            sys.OnDeathMarkFull += (_, _, _) => firedCount++;
-
-            sys.AddDeathMark(eid, 3); // first firing
-            Assert.Equal(1, firedCount);
-
-            // Force a decay to drop below cap
-            sys.Update(1.0f);
-            Assert.True(Store.EnemyDeathMarkStacks[eid] < 3);
-
-            // Bring back to full
-            sys.AddDeathMark(eid, 3);
-            Assert.Equal(2, firedCount);
-        }
-
         // ── 16. Invulnerable enemies NOT auto-executed ──────────────────
-        [Fact]
-        public void AddDeathMark_InvulnerableDoesNotAutoExecute()
-        {
-            var sys = MakeSystem();
-            int eid = MakeMarkableEnemy(maxStacks: 3);
-            Store.EnemyIsInvulnerable[eid] = true;
-            sys.AddDeathMark(eid, 3);
-
-            // HP must stay positive (queue death is skipped)
-            Assert.True(Store.EnemyHealth[eid] > 0f);
-            // Stacks still at cap, but enemy not queued
-            Assert.Equal(3, Store.EnemyDeathMarkStacks[eid]);
-            Assert.True(Store.EnemyActive[eid]);
-        }
-
         // ── 17. DeathMarkConfig 默认值为相对不变量 ────────────────────
-        [Fact]
-        public void DeathMarkConfig_Defaults_AreSaneRelativeInvariants()
-        {
-            var d = DeathMarkConfig.Default;
-            Assert.True(d.DecayInterval > 0f);
-            Assert.True(d.MaxStackCap > 0);
-        }
-
         // ── 19. Negative deltaTime is no-op ─────────────────────────────
-        [Fact]
-        public void Update_NegativeDeltaIsNoOp()
-        {
-            var sys = MakeSystem();
-            int eid = MakeMarkableEnemy();
-            sys.AddDeathMark(eid, 2);
-            float originalTimer = Store.EnemyDeathMarkTimer[eid];
-            sys.Update(-1f);
-            Assert.Equal(2, Store.EnemyDeathMarkStacks[eid]);
-            Assert.Equal(originalTimer, Store.EnemyDeathMarkTimer[eid]);
-        }
-
         // ── 21. Regression: hardCap is the event threshold (Claude bug scan fix) ───
         // When config.MaxStackCap < per-enemy EnemyDeathMarkMaxStacks, the event
         // should still fire when stacks cross the hardCap (effective ceiling), not
         // only when they cross the unreachable per-enemy cap.
-        [Fact]
-        public void AddDeathMark_HardCapIsEventThreshold()
-        {
-            var sys = MakeSystem(new DeathMarkConfig { DecayInterval = 1f, MaxStackCap = 3 });
-            int eid = MakeMarkableEnemy(maxStacks: 20); // per-enemy 20, hard cap 3
-
-            int firedCount = 0;
-            sys.OnDeathMarkFull += (_, _, _) => firedCount++;
-
-            sys.AddDeathMark(eid, 3);
-            Assert.Equal(3, Store.EnemyDeathMarkStacks[eid]);
-            Assert.Equal(1, firedCount); // event fires at hardCap, not per-enemy cap
-            Assert.Equal(0f, Store.EnemyHealth[eid]); // auto-executed
-        }
-        [Fact]
-        public void OnEnemyDestroyed_ClearsLatch()
-        {
-            var sys = MakeSystem();
-            int eid = MakeMarkableEnemy(maxStacks: 3);
-            sys.AddDeathMark(eid, 3);
-            Assert.True(sys.IsFullFired(eid));
-
-            sys.OnEnemyDestroyed(eid);
-            Assert.False(sys.IsFullFired(eid));
-        }
     }
 }

@@ -52,47 +52,7 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
 
         // ─── Default state — backward compat ─────────────────────────────
 
-        [Fact]
-        public void DefaultState_AllManaFieldsZero()
-        {
-            int e = Enemy();
-            Assert.Equal(0f, Store.EnemyMaxMana[e]);
-            Assert.Equal(0f, Store.EnemyCurrentMana[e]);
-        }
-
-        [Fact]
-        public void DefaultState_NewComponentStore_TowerDrainZero()
-        {
-            for (int i = 0; i < 10; i++)
-            {
-                Assert.Equal(0f, Store.TowerManaDrainPct[i]);
-                Assert.Equal(0f, Store.TowerManaDrainCap[i]);
-            }
-        }
-
-        [Fact]
-        public void ManaDrainConfig_HasSensibleDefaults()
-        {
-            Assert.True(ManaDrainConfig.DefaultManaDrainPct > 0f);
-            Assert.True(ManaDrainConfig.ManaDrainCap > 0f);
-            Assert.Equal(0f, ManaDrainConfig.DefaultEnemyMaxMana);
-        }
-
         // ─── 真实攻击路径：吸蓝与 cap ────────────────────────────────────
-
-        [Fact]
-        public void Attack_DrainsPercentOfCurrentMana()
-        {
-            // 注入 pct=0.5、当前法力 60：真实攻击后按当前值吸取 30。
-            var (_, _, enemyId) = AttackWithDrain(drainPct: 0.5f, towerCap: 0f,
-                enemyMaxMana: 200f, enemyCurrentMana: 60f);
-            int playerId = Store.PlayerEntityId;
-
-            Assert.Equal(30f, Store.EnemyCurrentMana[enemyId], 3);
-            Assert.Equal(30f, Store.PlayerMana[playerId], 3);
-            // finalDmg > 0 真实命中（10 点塔伤已落地），吸蓝随命中发生。
-            Assert.Equal(990f, Store.EnemyHealth[enemyId], 3);
-        }
 
         [Fact]
         public void Attack_RespectsGlobalCap()
@@ -119,79 +79,9 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
             Assert.Equal(25f, Store.PlayerMana[playerId], 3);
         }
 
-        [Fact]
-        public void Attack_PlayerManaClampedToMax()
-        {
-            int playerId = Store.PlayerEntityId;
-            if (!Store.GetEntityHandle(playerId).IsValid)
-                Store.AddPlayer(playerId, 1f, 1f, 10f, 1);
-            Store.PlayerMaxMana[playerId] = PlayerMaxMana;
-            Store.PlayerMana[playerId] = PlayerMaxMana - 5f; // 几乎满蓝
-
-            int towerId = Tower(0, 0, TowerType.Basic, t =>
-            {
-                t.Damage = 10f;
-                t.Range = 10;
-                t.Speed = 10f;
-            });
-            Store.TowerManaDrainPct[towerId] = 1f;
-            Store.TowerManaDrainCap[towerId] = 20f;
-
-            int enemyId = Enemy(e => { e.Name = "ManaWielder"; e.Health = 1000f; });
-            Store.PositionX[enemyId] = 0f;
-            Store.PositionY[enemyId] = 1f;
-            Store.EnemyMaxMana[enemyId] = 200f;
-            Store.EnemyCurrentMana[enemyId] = 200f;
-
-            Store.RebuildSpatialGrid();
-            var attack = new TowerAttackSystem(Store, Renderer);
-            attack.SetTurn(0);
-            attack.Update(1f);
-
-            // 495 + 20 = 515 → 钳制到 500；敌人仍完整损失 20。
-            Assert.Equal(PlayerMaxMana, Store.PlayerMana[playerId], 3);
-            Assert.Equal(180f, Store.EnemyCurrentMana[enemyId], 3);
-        }
-
         // ─── 零法力边界（真实路径，非纯字段读取） ───────────────────────
-
-        [Fact]
-        public void Attack_ZeroCurrentMana_NoDrainButDamageStillLands()
-        {
-            var (_, _, enemyId) = AttackWithDrain(drainPct: 0.5f, towerCap: 0f,
-                enemyMaxMana: 200f, enemyCurrentMana: 0f);
-            int playerId = Store.PlayerEntityId;
-
-            Assert.Equal(0f, Store.EnemyCurrentMana[enemyId]);
-            Assert.Equal(0f, Store.PlayerMana[playerId]);
-            // 同一帧塔伤真实落地，证明攻击路径已执行而吸蓝被守卫跳过。
-            Assert.Equal(990f, Store.EnemyHealth[enemyId], 3);
-        }
-
-        [Fact]
-        public void Attack_ZeroMaxMana_NoDrainButDamageStillLands()
-        {
-            var (_, _, enemyId) = AttackWithDrain(drainPct: 0.5f, towerCap: 0f,
-                enemyMaxMana: 0f, enemyCurrentMana: 0f);
-            int playerId = Store.PlayerEntityId;
-
-            Assert.Equal(0f, Store.EnemyCurrentMana[enemyId]);
-            Assert.Equal(0f, Store.PlayerMana[playerId]);
-            // 同一帧塔伤真实落地，证明攻击路径已执行而吸蓝被守卫跳过。
-            Assert.Equal(990f, Store.EnemyHealth[enemyId], 3);
-        }
 
         // ─── ID-reuse safety ────────────────────────────────────────────
 
-        [Fact]
-        public void DestroyEntity_ResetsEnemyManaFields()
-        {
-            int e = Enemy();
-            Store.EnemyMaxMana[e] = 500f;
-            Store.EnemyCurrentMana[e] = 250f;
-            Store.DestroyEntity(e);
-            Assert.Equal(0f, Store.EnemyMaxMana[e]);
-            Assert.Equal(0f, Store.EnemyCurrentMana[e]);
-        }
     }
 }

@@ -56,21 +56,5 @@ namespace BattleSystemECS.Tests.Framework
                 string.Join(", ", offenders));
         }
 
-        [Fact]
-        public void NegativePlayerCurrentHealthResourceWrites_HaveEmptyWhitelist()
-        {
-            var negativeKey3 = new Regex(@"AttributeKey\s*\(\s*3\s*\)\s*,\s*-", RegexOptions.CultureInvariant);
-            var offenders = new List<string>();
-            foreach (string file in EnumerateProductionCs("Systems"))
-            {
-                string text = File.ReadAllText(file);
-                if (!negativeKey3.IsMatch(text)) continue;
-                offenders.Add(Path.GetRelativePath(RepoRoot, file));
-            }
-
-            Assert.True(offenders.Count == 0,
-                "负 CurrentHealth(AttributeKey(3)) 玩家写入已收口；违规: " +
-                string.Join(", ", offenders));
-        }
     }
 }

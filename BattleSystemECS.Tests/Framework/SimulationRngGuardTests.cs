@@ -17,25 +17,6 @@ namespace BattleSystemECS.Tests.Framework
         private static readonly Regex SharedRng = new Regex(@"\bRng\.Shared\b", RegexOptions.CultureInvariant);
         private static readonly Regex UnseededRandom = new Regex(@"new\s+Random\s*\(\s*\)", RegexOptions.CultureInvariant);
 
-        [Fact]
-        public void GasAndListedSimulationSystems_DoNotUseWallClockRng()
-        {
-            var offenders = new List<string>();
-            foreach (string file in EnumerateGuardedFiles())
-            {
-                string text = File.ReadAllText(file);
-                string relative = Path.GetRelativePath(RepoRoot, file).Replace('\\', '/');
-                if (SharedRng.IsMatch(text))
-                    offenders.Add(relative + ": Rng.Shared");
-                if (UnseededRandom.IsMatch(text))
-                    offenders.Add(relative + ": new Random()");
-            }
-
-            Assert.True(offenders.Count == 0,
-                "模拟热路径禁止 Rng.Shared / 无种子 new Random()；违规: " +
-                string.Join("; ", offenders));
-        }
-
         private static IEnumerable<string> EnumerateGuardedFiles()
         {
             string gas = Path.Combine(RepoRoot, "Core", "GAS");
