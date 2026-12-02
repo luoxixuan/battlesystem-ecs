@@ -196,6 +196,42 @@ namespace BattleSystemECS.Systems
         }
 
         /// <summary>
+        /// 缓存命中快探：只比较树引用 + 眩晕 + 位置（完整键中最便宜且总会用到的部分）。
+        /// 仅当树的输入掩码 ⊆ Position（不读生命/蓄力/攻击就绪）时，快探命中等价于完整键命中；
+        /// 树为 null、无掩码、掩码含其他输入时返回 false，走完整路径。
+        /// 调用方命中后仍须确认无待处理特殊状态（HasPendingSpecialState），否则落回完整路径。
+        /// </summary>
+        private bool IsBtCacheHitFast(BTCachedTree cachedBt, int enemyId, bool stunFlag, float stunDuration)
+        {
+            if (cachedBt == null || !cachedBt.InputMaskComputed) return false;
+            if ((cachedBt.InputMask & ~BTInputMask.Position) != 0) return false;
+            if (!ReferenceEquals(_enemyBtCache[enemyId], cachedBt)) return false;
+            if (_stunFlagCache[enemyId] != stunFlag ||
+                _enemyStunDurationCache[enemyId] != stunDuration)
+                return false;
+            if (_enemyPosXCache[enemyId] != store.PositionX[enemyId] ||
+                _enemyPosYCache[enemyId] != store.PositionY[enemyId] ||
+                _playerPosXCache != _playerX || _playerPosYCache != _playerY)
+                return false;
+            return true;
+        }
+
+        /// <summary>
+        /// 快探命中后确认：狂怒倒计时、诱饵过期、阶段切换、LastStand 均无待处理事项。
+        /// 任一触发器存活即返回 true，调用方落回完整路径执行相应副作用。
+        /// 注意：阶段字符串非空即视为存活（完整路径每帧 Split 解析，保守起见不区分是否真会切换）。
+        /// </summary>
+        private bool HasPendingSpecialState(int enemyId)
+        {
+            if (store.EnemyEnrageTimer[enemyId] > 0f) return true;
+            if (store.EnemyIsDecoy[enemyId]) return true;
+            if (!string.IsNullOrEmpty(store.EnemyPhaseThresholds[enemyId])) return true;
+            if (store.EnemyPhaseCount[enemyId] > 0) return true;
+            if (!store.EnemyLastStandActive[enemyId] && store.EnemyLastStandHpFraction[enemyId] > 0f) return true;
+            return false;
+        }
+
+        /// <summary>
         /// Evaluate behavior trees for all active enemies and set EnemyAIAction.
         /// Execute damage effects for the current turn's actions.
         /// </summary>
@@ -253,6 +289,17 @@ namespace BattleSystemECS.Systems
                     }
 
                     var cachedBt = store.EnemyBehaviorTree[enemyId];
+
+                    // Round 4c 快探：掩码 ⊆ Position 的树，命中且无待处理特殊状态时直接用缓存动作，
+                    // 跳过生命/蓄力等逐数组读取。未命中或触发器存活时落回完整路径，副作用与原来一致。
+                    if (IsBtCacheHitFast(cachedBt, enemyId, store.EnemyStunFlag[enemyId], store.EnemyStunDurationLeft[enemyId])
+                        && !HasPendingSpecialState(enemyId))
+                    {
+                        store.SetEnemyActionEnum(enemyId, _lastActionCache[enemyId]);
+                        if (IsAbilityAction(_lastActionCache[enemyId]))
+                            collect.AbilityActions.Add(new AttackEvent { EnemyId = enemyId, ActionType = _lastActionCache[enemyId] });
+                        continue;
+                    }
 
                     // Check BT evaluation cache — also track stun duration changes
                     float enemyHealth = store.EnemyHealth[enemyId];
@@ -538,6 +585,16 @@ namespace BattleSystemECS.Systems
                             continue;
 
                         var cachedBt = store.EnemyBehaviorTree[enemyId];
+
+                        // Round 4c 快探：与顺序路径相同（见上），命中且无待处理特殊状态时跳过逐数组前置检查。
+                        if (IsBtCacheHitFast(cachedBt, enemyId, store.EnemyStunFlag[enemyId], store.EnemyStunDurationLeft[enemyId])
+                            && !HasPendingSpecialState(enemyId))
+                        {
+                            store.SetEnemyActionEnum(enemyId, _lastActionCache[enemyId]);
+                            if (IsAbilityAction(_lastActionCache[enemyId]))
+                                collect.AbilityActions.Add(new AttackEvent { EnemyId = enemyId, ActionType = _lastActionCache[enemyId] });
+                            continue;
+                        }
 
                         // Check BT evaluation cache — also track stun duration changes
                         float enemyHealth = store.EnemyHealth[enemyId];
