@@ -80,9 +80,8 @@ namespace BattleSystemECS
         private static void RunBenchmarkDirect(int scenario)
         {
             var store = new Core.ComponentStore();
-            var gameConfig = new Config.GameConfig();
-            Config.GameConfigLoader.LoadConfig(new Core.ConsoleLogger());
-            var bench = new Systems.BenchmarkSystem(store);
+            var gameConfig = Config.GameConfigLoader.LoadConfig(new Core.ConsoleLogger());
+            var bench = new Systems.BenchmarkSystem(store, gameConfig);
             bench.RunBenchmark(scenario);
         }
     }
