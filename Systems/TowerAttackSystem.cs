@@ -2531,8 +2531,11 @@ namespace BattleSystemECS.Systems
 
                 if (_chainIndexUsable && IsCellCoordinate(originX) && IsCellCoordinate(originY))
                 {
-                    // 由内向外按切比雪夫环扫格：环 k 内任一点与原点真实距离 ≥ k-1；
-                    // 当 (k-2)² > 当前最优 distSq 时，环 k 及更外的候选（含浮点舍入）不可能更近或同距，停止。
+                    // 由内向外按切比雪夫环扫格：环 k 内任一点与原点真实距离 ≥ k-1，
+                    // 故环 k 候选的 distSq ≥ (k-1)²。当前最优为 bestDistSq 时，若
+                    // (k-1)² > bestDistSq + 1e-4f，则环 k 及更外不可能更近或同距
+                    // （1e-4f 余量 >> float32 的 distSq 舍入误差 ~5e-6，可保证
+                    // 同距平局 (distSq, 列表下标) 的选取与全量扫描逐字一致），停止。
                     // 最远只扫到射程 +1 格（超大射程钳到索引格数）。
                     long absRange = chainRange < 0 ? -(long)chainRange : chainRange;
                     int reach = (int)Math.Min(absRange + 1, ChainIndexMaxCells);
@@ -2540,7 +2543,7 @@ namespace BattleSystemECS.Systems
                     int ocy = (int)Math.Floor(originY) - _chainMinY;
                     for (int ring = 0; ring <= reach; ring++)
                     {
-                        if (ring >= 2 && bestIdx >= 0 && (float)(ring - 2) * (ring - 2) > bestDistSq) break;
+                        if (ring >= 2 && bestIdx >= 0 && (float)(ring - 1) * (ring - 1) > bestDistSq + 1e-4f) break;
                         int x0 = ocx - ring, x1 = ocx + ring, y0 = ocy - ring, y1 = ocy + ring;
                         // 原点在索引外时，环与索引尚未相交则继续外扩（受 reach 上限约束）
                         if (x1 < 0 || y1 < 0 || x0 >= _chainCellsX || y0 >= _chainCellsY) continue;
