@@ -9,6 +9,34 @@ namespace BattleSystemECS.Tests.Features.Enemies
 {
     public sealed class ParallelCollectDeterminismTests : BattleTestBase
     {
+        [Theory]
+        [InlineData(8)]
+        [InlineData(600)]
+        public void EnemyAiDecoyExpiryQueuesStableDeathsExactlyOnce(int enemyCount)
+        {
+            int playerId=Player();
+            int callbackCount=0;
+            Store.OnEnemyKilled+=(enemyId,killerId)=>callbackCount++;
+            for(int i=0;i<enemyCount;i++)
+            {
+                int enemyId=Enemy(e=>{e.Health=1f;e.MaxHealth=1f;e.GoldReward=0;});
+                Store.EnemyIsDecoy[enemyId]=true;
+                Store.EnemyDecoyLifetimeLeft[enemyId]=0.001f;
+            }
+            var ability=new EnemyAbilitySystem(Store,Renderer,playerId,Config);
+            var system=new EnemyAISystem(Store,Renderer,playerId,Config,ability);
+
+            system.SetTurn(1,0.016f);
+            system.Update();
+            Store.ResolveEnemiesKilledThisFrame();
+            Store.ResolveEnemiesKilledThisFrame();
+
+            Assert.Equal(0,Store.GetActiveEnemyCount());
+            Assert.Equal(enemyCount,callbackCount);
+            Assert.Equal(enemyCount,Store.TotalKills);
+            Assert.Equal(0f,Store.GetPlayerGold(playerId));
+        }
+
         [Fact]
         public void EnemyAiParallelAttackAndLifestealCommitInStableEnemyOrder()
         {

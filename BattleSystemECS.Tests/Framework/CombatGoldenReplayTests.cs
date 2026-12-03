@@ -14,6 +14,74 @@ namespace BattleSystemECS.Tests.Framework
     public sealed class CombatGoldenReplayTests : BattleTestBase
     {
         [Fact]
+        public void SameFrameFourteenHits_EmitsFourteenDamageEventsForSameTarget()
+        {
+            var events = new RecordingEventBus();
+            int playerId = Player(p => { p.Health = 1000f; });
+            int enemyId = Enemy(e => { e.X = 0f; e.Y = 0f; e.Health = 1000f; e.MaxHealth = 1000f; });
+            for (int i = 0; i < 14; i++)
+            {
+                int towerId = RawTower(0, 0, TowerType.Basic, damage: 1f, range: 2, speed: 1f);
+                Store.TowerCritChance[towerId] = 0f;
+                Store.TowerDamageVariance[towerId] = 0f;
+            }
+            var scheduler = new FrameScheduler(Store, Config, events);
+            var attack = new Systems.TowerAttackSystem(Store, Renderer, null, 10, new EventBus(), events);
+            scheduler.Combat.TowerAttack = attack;
+            scheduler.CombatSetup.TowerAttack = attack;
+            RebuildGrid();
+            SealDirect(scheduler);
+            scheduler.Tick(1f, 0);
+            scheduler.Tick(0f, 1);
+            Assert.Equal(14, events.DamageTargets.Count);
+            Assert.All(events.DamageTargets, id => Assert.Equal(enemyId, id));
+            Assert.Equal(14, events.Events.Count);
+            Assert.All(events.Events, kind => Assert.Equal("damage", kind));
+            Assert.Equal(986f, Store.EnemyHealth[enemyId]);
+            Assert.Equal(0, Store.TotalKills);
+            Assert.True(Store.IsPlayerAlive(playerId));
+        }
+
+        [Fact]
+        public void BulletTime_PoisonUsesCombatClock_AtFullTickRate()
+        {
+            Player(p => { p.Health = 1000f; });
+            int enemyId = Enemy(e => { e.Health = 100f; e.MaxHealth = 100f; });
+            var buff = new Systems.BuffSystem(Store, 0, Renderer);
+            var poison = Core.GAS.GameplayEffectDef.Periodic("Poison", Core.GAS.AttributeSetDefinitions.ENEMY_HEALTH, 10f, 2f, 1f);
+            buff.ApplyDot(enemyId, poison);
+            var scheduler = new FrameScheduler(Store, Config);
+            scheduler.SkillBuff.Buff = buff;
+            Store.PlayerBulletTimeTurnsLeft[0] = 2f;
+            Store.PlayerBulletTimeScale[0] = 0.25f;
+            SealDirect(scheduler);
+            scheduler.Tick(1f, 0);
+            scheduler.Tick(1f, 1);
+            Assert.Equal(80f, Store.EnemyHealth[enemyId]);
+        }
+
+        [Fact]
+        public void BulletTime_TowerAttackUsesCombatClock_AndHitsNormally()
+        {
+            Player(p => { p.Health = 1000f; });
+            int enemyId = Enemy(e => { e.X = 0f; e.Y = 0f; e.Health = 300f; e.MaxHealth = 300f; });
+            int towerId = RawTower(0, 0, TowerType.Basic, damage: 100f, range: 2, speed: 1f);
+            Store.TowerCritChance[towerId] = 0f;
+            Store.TowerDamageVariance[towerId] = 0f;
+            var scheduler = new FrameScheduler(Store, Config);
+            var attack = new Systems.TowerAttackSystem(Store, Renderer);
+            scheduler.Combat.TowerAttack = attack;
+            scheduler.CombatSetup.TowerAttack = attack;
+            Store.PlayerBulletTimeTurnsLeft[0] = 2f;
+            Store.PlayerBulletTimeScale[0] = 0.25f;
+            RebuildGrid();
+            SealDirect(scheduler);
+            scheduler.Tick(1f, 0);
+            scheduler.Tick(0f, 1);
+            Assert.Equal(200f, Store.EnemyHealth[enemyId]);
+        }
+
+        [Fact]
         public void WaveFrame_ReplaysOnFreshStores_WithExpectedKillRewardAndEvents()
         {
             // Bug 回归：重放必须使用独立初态，并保留真实减伤、死亡与奖励事实。

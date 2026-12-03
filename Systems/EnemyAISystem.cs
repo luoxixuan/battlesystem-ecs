@@ -76,25 +76,21 @@ namespace BattleSystemECS.Systems
         private readonly List<BossPhaseChangedEvent> _phaseChangeEvents
             = new List<BossPhaseChangedEvent>();
 
-        // BT evaluation cache — 键 = 树实际读取的输入（见 BTCachedTree.InputMask）+ 眩晕状态。
-        // 旧键是“敌人生命/玩家生命/蓄力/眩晕”五项全比：玩家攻击每帧扣所有敌人的血，
-        // 导致缓存永不命中。位置、攻击就绪只在树用到时才参与比较；树引用本身也参与
-        // 比较（换树即失效）。眩晕始终参与（眩晕短路在 BT 之外）。
-        private float _cachedPlayerHealth = -1;
+        // Cache only the BT decision. Per-frame controls and action execution are never cached.
+        private long _playerPositionVersion;
+        private readonly long[] _playerPositionVersionCache = new long[ComponentStore.MAX_ENTITIES];
+        private readonly int[] _enemyGenerationCache = new int[ComponentStore.MAX_ENTITIES];
         private readonly float[] _enemyHealthCache = new float[ComponentStore.MAX_ENTITIES];
+        private readonly float[] _enemyMaxHealthCache = new float[ComponentStore.MAX_ENTITIES];
+        private readonly float[] _playerHealthCache = new float[ComponentStore.MAX_ENTITIES];
         private readonly int[] _enemyChargeCounterCache = new int[ComponentStore.MAX_ENTITIES];
-        private readonly float[] _enemyStunDurationCache = new float[ComponentStore.MAX_ENTITIES];
-        private readonly bool[] _stunFlagCache = new bool[ComponentStore.MAX_ENTITIES];
         private readonly EnemyActionType[] _lastActionCache = new EnemyActionType[ComponentStore.MAX_ENTITIES];
         private readonly string[] _lastActionStringCache = new string[ComponentStore.MAX_ENTITIES];
-        // 掩码相关键缓存：位置（敌人 + 玩家）与攻击就绪。
+        private readonly string[] _lastAbilityIdCache = new string[ComponentStore.MAX_ENTITIES];
         private readonly float[] _enemyPosXCache = new float[ComponentStore.MAX_ENTITIES];
         private readonly float[] _enemyPosYCache = new float[ComponentStore.MAX_ENTITIES];
-        private float _playerPosXCache;
-        private float _playerPosYCache;
         private readonly bool[] _enemyAttackReadyCache = new bool[ComponentStore.MAX_ENTITIES];
         private readonly BTCachedTree[] _enemyBtCache = new BTCachedTree[ComponentStore.MAX_ENTITIES];
-        // 回退路径（无行为树）按类型名查树：类型名变化即失效。
         private readonly string[] _enemyTypeNameCache = new string[ComponentStore.MAX_ENTITIES];
 
         public EnemyAISystem(ComponentStore store, IRenderer logger, int playerId, GameConfig gameConfig,
@@ -126,44 +122,39 @@ namespace BattleSystemECS.Systems
         public void SetTurn(int turn, float deltaTime = 0f)
         {
             currentTurn = turn;
-            _playerX = store.PositionX[playerId];
-            _playerY = store.PositionY[playerId];
+            float playerX = store.PositionX[playerId];
+            float playerY = store.PositionY[playerId];
+            if (_playerX != playerX || _playerY != playerY)
+                _playerPositionVersion++;
+            _playerX = playerX;
+            _playerY = playerY;
             _activeEnemyList = store.GetCachedActiveEnemyIds();
-            _cachedPlayerHealth = store.PlayerCurrentHealth[playerId];
             _playerHasKnockbackImmunity = techTreeSystem?.GetKnockbackImmunity() ?? false;
             _currentDeltaTime = deltaTime;
         }
 
-        /// <summary>
-        /// BT 缓存命中判定：只比较该敌人当前行为树实际读取的输入（InputMask），
-        /// 外加眩晕（BT 外短路）与树引用（换树即失效）。未建掩码的树（手工构造/回退）
-        /// 按 All 处理，与旧五项全比逻辑等价。
-        /// </summary>
-        private bool IsBtCacheHit(BTCachedTree cachedBt, int enemyId,
-            float enemyHealth, float playerHealth, int chargeCounter,
-            bool stunFlag, float stunDuration)
+        private static BTInputMask GetBtInputMask(BTCachedTree tree) =>
+            tree == null ? BTInputMask.Position : tree.InputMaskComputed ? tree.InputMask : BTInputMask.All;
+
+        private bool IsBtCacheHit(BTCachedTree tree, int enemyId, int generation,
+            float enemyHealth, float enemyMaxHealth, int chargeCounter)
         {
-            if (!ReferenceEquals(_enemyBtCache[enemyId], cachedBt))
+            if (generation == 0 || _enemyGenerationCache[enemyId] != generation ||
+                !ReferenceEquals(_enemyBtCache[enemyId], tree))
                 return false;
-            if (_stunFlagCache[enemyId] != stunFlag ||
-                _enemyStunDurationCache[enemyId] != stunDuration)
+
+            BTInputMask mask = GetBtInputMask(tree);
+            if (tree == null && !ReferenceEquals(_enemyTypeNameCache[enemyId], GetBehaviorTreeName(enemyId)))
                 return false;
-            // null 树走 GetFallbackAction（只读位置）；手工构造的树（无掩码）保守按 All。
-            BTInputMask mask = cachedBt == null ? BTInputMask.Position
-                : cachedBt.InputMaskComputed ? cachedBt.InputMask : BTInputMask.All;
-            if (cachedBt == null &&
-                !ReferenceEquals(_enemyTypeNameCache[enemyId], store.GetEnemyTypeName(enemyId)))
+            if ((mask & BTInputMask.Position) != 0 &&
+                (_playerPositionVersionCache[enemyId] != _playerPositionVersion ||
+                 _enemyPosXCache[enemyId] != store.PositionX[enemyId] ||
+                 _enemyPosYCache[enemyId] != store.PositionY[enemyId]))
                 return false;
-            if ((mask & BTInputMask.Position) != 0)
-            {
-                if (_enemyPosXCache[enemyId] != store.PositionX[enemyId] ||
-                    _enemyPosYCache[enemyId] != store.PositionY[enemyId] ||
-                    _playerPosXCache != _playerX || _playerPosYCache != _playerY)
-                    return false;
-            }
-            if ((mask & BTInputMask.EnemyHealth) != 0 && _enemyHealthCache[enemyId] != enemyHealth)
+            if ((mask & BTInputMask.EnemyHealth) != 0 &&
+                (_enemyHealthCache[enemyId] != enemyHealth || _enemyMaxHealthCache[enemyId] != enemyMaxHealth))
                 return false;
-            if ((mask & BTInputMask.PlayerHealth) != 0 && _cachedPlayerHealth != playerHealth)
+            if ((mask & BTInputMask.PlayerHealth) != 0 && _playerHealthCache[enemyId] != store.PlayerCurrentHealth[playerId])
                 return false;
             if ((mask & BTInputMask.Charge) != 0 && _enemyChargeCounterCache[enemyId] != chargeCounter)
                 return false;
@@ -172,27 +163,116 @@ namespace BattleSystemECS.Systems
             return true;
         }
 
-        /// <summary>缓存未命中、BT 评估后记录本次键值（只写掩码内的输入 + 眩晕 + 树引用）。</summary>
-        private void StoreBtCacheKey(int enemyId, BTCachedTree cachedBt,
-            float enemyHealth, int chargeCounter, bool stunFlag, float stunDuration)
+        private string GetBehaviorTreeName(int enemyId)
         {
-            BTInputMask mask = cachedBt == null ? BTInputMask.Position
-                : cachedBt.InputMaskComputed ? cachedBt.InputMask : BTInputMask.All;
-            _enemyBtCache[enemyId] = cachedBt;
-            if (cachedBt == null)
-                _enemyTypeNameCache[enemyId] = store.GetEnemyTypeName(enemyId);
-            _stunFlagCache[enemyId] = stunFlag;
-            _enemyStunDurationCache[enemyId] = stunDuration;
+            string monsterType = store.GetEnemyTypeName(enemyId);
+            return string.IsNullOrEmpty(monsterType) ? store.GetName(enemyId) : monsterType;
+        }
+
+        private void StoreBtCacheKey(int enemyId, int generation, BTCachedTree tree,
+            float enemyHealth, float enemyMaxHealth, int chargeCounter)
+        {
+            BTInputMask mask = GetBtInputMask(tree);
+            _enemyGenerationCache[enemyId] = generation;
+            _enemyBtCache[enemyId] = tree;
+            if (tree == null)
+                _enemyTypeNameCache[enemyId] = GetBehaviorTreeName(enemyId);
             if ((mask & BTInputMask.Position) != 0)
             {
                 _enemyPosXCache[enemyId] = store.PositionX[enemyId];
                 _enemyPosYCache[enemyId] = store.PositionY[enemyId];
-                _playerPosXCache = _playerX;
-                _playerPosYCache = _playerY;
+                _playerPositionVersionCache[enemyId] = _playerPositionVersion;
             }
-            if ((mask & BTInputMask.EnemyHealth) != 0) _enemyHealthCache[enemyId] = enemyHealth;
+            if ((mask & BTInputMask.EnemyHealth) != 0)
+            {
+                _enemyHealthCache[enemyId] = enemyHealth;
+                _enemyMaxHealthCache[enemyId] = enemyMaxHealth;
+            }
+            if ((mask & BTInputMask.PlayerHealth) != 0)
+                _playerHealthCache[enemyId] = store.PlayerCurrentHealth[playerId];
             if ((mask & BTInputMask.Charge) != 0) _enemyChargeCounterCache[enemyId] = chargeCounter;
             if ((mask & BTInputMask.AttackReady) != 0) _enemyAttackReadyCache[enemyId] = store.IsEnemyAttackReady(enemyId);
+        }
+
+        // Both the sequential and parallel paths apply live control state before using a cached decision.
+        private bool TryGetControlledAction(int enemyId, out EnemyActionType action)
+        {
+            action = EnemyActionType.None;
+            if (store.EnemyStunFlag[enemyId] || store.EnemyIsDecoy[enemyId])
+                return true;
+
+            if (store.EnemyIsPolymorphed[enemyId])
+            {
+                float left = store.EnemyPolymorphDurationLeft[enemyId] - _currentDeltaTime;
+                if (left > 0f)
+                {
+                    store.EnemyPolymorphDurationLeft[enemyId] = left;
+                    action = EnemyActionType.Polymorphed;
+                    return true;
+                }
+
+                store.EnemyPolymorphDurationLeft[enemyId] = 0f;
+                store.EnemyIsPolymorphed[enemyId] = false;
+                store.EnemyPolymorphDamageTakenMultiplier[enemyId] = 1f;
+            }
+
+            if (!store.EnemyIsFreeRoam[enemyId]) return false;
+            action = EnemyActionType.Wandering;
+            return true;
+        }
+
+        private void CollectEnemyDecision(int enemyId, BTCachedTree tree, float enemyHealth,
+            float enemyMaxHealth, int chargeCounter, EnemyAiCollectBuffer collect)
+        {
+            if (TryGetControlledAction(enemyId, out var actionEnum))
+            {
+                store.SetEnemyActionEnum(enemyId, actionEnum);
+                store.EnemyCastAbilityId[enemyId] = null;
+                return;
+            }
+
+            int generation = store.GetEntityHandle(enemyId).Generation;
+            string abilityId;
+            if (IsBtCacheHit(tree, enemyId, generation, enemyHealth, enemyMaxHealth, chargeCounter))
+            {
+                actionEnum = _lastActionCache[enemyId];
+                abilityId = _lastAbilityIdCache[enemyId];
+            }
+            else
+            {
+                // Config fallback trees keep their existing live lookup when there is no attached tree.
+                tree ??= gameConfig.GetCachedBehaviorTree(GetBehaviorTreeName(enemyId));
+                string action;
+                if (tree != null)
+                    action = BTCachedTreeEvaluator.EvaluateWithEnumAndAbility(tree, enemyId, store,
+                        playerId, currentTurn, out actionEnum, out abilityId);
+                else
+                {
+                    action = GetFallbackAction(enemyId);
+                    actionEnum = StringToActionEnum(action);
+                    abilityId = null;
+                }
+                StoreBtCacheKey(enemyId, generation, tree, enemyHealth, enemyMaxHealth, chargeCounter);
+                _lastActionCache[enemyId] = actionEnum;
+                _lastActionStringCache[enemyId] = action;
+                _lastAbilityIdCache[enemyId] = abilityId;
+            }
+
+            store.SetEnemyActionEnum(enemyId, actionEnum);
+            store.EnemyCastAbilityId[enemyId] = abilityId;
+            if (actionEnum == EnemyActionType.AttackMelee ||
+                actionEnum == EnemyActionType.RangedAttack ||
+                actionEnum == EnemyActionType.ChargeAttack)
+            {
+                collect.Attacks.Add(new AttackEvent
+                {
+                    EnemyId = enemyId,
+                    ActionType = actionEnum,
+                    Param = actionEnum == EnemyActionType.ChargeAttack ? store.EnemyChargeParam[enemyId] : 0f
+                });
+            }
+            else if (IsAbilityAction(actionEnum))
+                collect.AbilityActions.Add(new AttackEvent { EnemyId = enemyId, ActionType = actionEnum });
         }
 
         /// <summary>
@@ -254,13 +334,9 @@ namespace BattleSystemECS.Systems
 
                     var cachedBt = store.EnemyBehaviorTree[enemyId];
 
-                    // Check BT evaluation cache — also track stun duration changes
                     float enemyHealth = store.EnemyHealth[enemyId];
                     float enemyMaxHealth = store.EnemyMaxHealth[enemyId];
-                    float playerHealth = store.PlayerCurrentHealth[playerId];
                     int chargeCounter = store.GetEnemyAIChargeCounter(enemyId);
-                    bool stunFlag = store.EnemyStunFlag[enemyId];
-                    float stunDuration = store.EnemyStunDurationLeft[enemyId];
 
                     // Boss Phase / Enrage updates
                     float enrageTimer = store.EnemyEnrageTimer[enemyId];
@@ -420,106 +496,7 @@ namespace BattleSystemECS.Systems
                             store.SetEnemyAttackDamage(enemyId, store.EnemyDamage[enemyId] * lsDmgMult);
                     }
 
-                    if (IsBtCacheHit(cachedBt, enemyId, enemyHealth, playerHealth,
-                        chargeCounter, stunFlag, stunDuration))
-                    {
-                        store.SetEnemyActionEnum(enemyId, _lastActionCache[enemyId]);
-                        if (IsAbilityAction(_lastActionCache[enemyId]))
-                            collect.AbilityActions.Add(new AttackEvent { EnemyId = enemyId, ActionType = _lastActionCache[enemyId] });
-                        continue;
-                    }
-
-                    // Cache miss: evaluate behavior tree
-                    string action;
-                    EnemyActionType actionEnum;
-                    string abilityId = null;
-
-                    if (store.EnemyStunFlag[enemyId])
-                    {
-                        action = "none";
-                        actionEnum = EnemyActionType.None;
-                        store.SetEnemyActionEnum(enemyId, actionEnum);
-                        _lastActionCache[enemyId] = actionEnum;
-                        continue;
-                    }
-
-                    // Polymorph CC: enemy is transformed into a harmless form (变羊/变小鸡).
-                    // Short-circuit BT evaluation to None — enemy cannot attack or use abilities
-                    // while polymorphed. Decay the duration each frame; clear flag when it expires.
-                    // This guard runs in both the sequential and parallel paths below.
-                    if (store.EnemyIsPolymorphed[enemyId])
-                    {
-                        float polyLeft = store.EnemyPolymorphDurationLeft[enemyId] - _currentDeltaTime;
-                        if (polyLeft <= 0f)
-                        {
-                            // Polymorph expired: clear flag, reset damage-taken multiplier to neutral
-                            store.EnemyPolymorphDurationLeft[enemyId] = 0f;
-                            store.EnemyIsPolymorphed[enemyId] = false;
-                            store.EnemyPolymorphDamageTakenMultiplier[enemyId] = 1f;
-                            // Fall through to normal BT evaluation this frame (no skip)
-                        }
-                        else
-                        {
-                            store.EnemyPolymorphDurationLeft[enemyId] = polyLeft;
-                            action = "none";
-                            actionEnum = EnemyActionType.Polymorphed;
-                            store.SetEnemyActionEnum(enemyId, actionEnum);
-                            _lastActionCache[enemyId] = actionEnum;
-                            _lastActionStringCache[enemyId] = action;
-                            continue; // polymorphed this frame — skip BT, can't attack/cast
-                        }
-                    }
-
-                    if (cachedBt != null)
-                    {
-                        action = BTCachedTreeEvaluator.EvaluateWithEnumAndAbility(
-                            cachedBt, enemyId, store, playerId, currentTurn,
-                            out actionEnum, out abilityId);
-                    }
-                    else
-                    {
-                        string monsterType = store.GetEnemyTypeName(enemyId);
-                        if (string.IsNullOrEmpty(monsterType))
-                            monsterType = store.GetName(enemyId);
-                        cachedBt = gameConfig.GetCachedBehaviorTree(monsterType);
-                        if (cachedBt != null)
-                        {
-                            action = BTCachedTreeEvaluator.EvaluateWithEnumAndAbility(
-                                cachedBt, enemyId, store, playerId, currentTurn,
-                                out actionEnum, out abilityId);
-                        }
-                        else
-                        {
-                            action = GetFallbackAction(enemyId);
-                            actionEnum = StringToActionEnum(action);
-                        }
-                    }
-                    store.SetEnemyActionEnum(enemyId, actionEnum);
-                    store.EnemyCastAbilityId[enemyId] = abilityId;
-
-                    StoreBtCacheKey(enemyId, cachedBt, enemyHealth,
-                        chargeCounter, stunFlag, stunDuration);
-                    _lastActionCache[enemyId] = actionEnum;
-                    _lastActionStringCache[enemyId] = action;
-
-                    // Collect attack events
-                    if (actionEnum == EnemyActionType.AttackMelee ||
-                        actionEnum == EnemyActionType.RangedAttack ||
-                        actionEnum == EnemyActionType.ChargeAttack)
-                    {
-                        float param = (actionEnum == EnemyActionType.ChargeAttack)
-                            ? store.EnemyChargeParam[enemyId] : 0f;
-                        collect.Attacks.Add(new AttackEvent
-                        {
-                            EnemyId = enemyId,
-                            ActionType = actionEnum,
-                            Param = param
-                        });
-                    }
-                    else if (IsAbilityAction(actionEnum))
-                    {
-                        collect.AbilityActions.Add(new AttackEvent { EnemyId = enemyId, ActionType = actionEnum });
-                    }
+                    CollectEnemyDecision(enemyId, cachedBt, enemyHealth, enemyMaxHealth, chargeCounter, collect);
                 }
             }
             else
@@ -539,13 +516,9 @@ namespace BattleSystemECS.Systems
 
                         var cachedBt = store.EnemyBehaviorTree[enemyId];
 
-                        // Check BT evaluation cache — also track stun duration changes
                         float enemyHealth = store.EnemyHealth[enemyId];
                         float enemyMaxHealth = store.EnemyMaxHealth[enemyId];
-                        float playerHealth = store.PlayerCurrentHealth[playerId];
                         int chargeCounter = store.GetEnemyAIChargeCounter(enemyId);
-                        bool stunFlag = store.EnemyStunFlag[enemyId];
-                        float stunDuration = store.EnemyStunDurationLeft[enemyId];
 
                         // Boss Phase / Enrage updates
                         float enrageTimer = store.EnemyEnrageTimer[enemyId];
@@ -708,104 +681,7 @@ namespace BattleSystemECS.Systems
                                 store.SetEnemyAttackDamage(enemyId, store.EnemyDamage[enemyId] * lsDmgMult);
                         }
 
-                        if (IsBtCacheHit(cachedBt, enemyId, enemyHealth, playerHealth,
-                            chargeCounter, stunFlag, stunDuration))
-                        {
-                            store.SetEnemyActionEnum(enemyId, _lastActionCache[enemyId]);
-                            if (IsAbilityAction(_lastActionCache[enemyId]))
-                                collect.AbilityActions.Add(new AttackEvent { EnemyId = enemyId, ActionType = _lastActionCache[enemyId] });
-                            continue;
-                        }
-
-                        // Cache miss: evaluate behavior tree
-                        string action;
-                        EnemyActionType actionEnum;
-                        string abilityId = null;
-
-                        if (store.EnemyStunFlag[enemyId])
-                        {
-                            action = "none";
-                            actionEnum = EnemyActionType.None;
-                            store.SetEnemyActionEnum(enemyId, actionEnum);
-                            _lastActionCache[enemyId] = actionEnum;
-                            continue;
-                        }
-
-                        // Decoys are passive: no movement, no attacks, no abilities.
-                        // They exist solely to draw enemy aggro and absorb damage until they expire
-                        // (handled above) or are killed. Set action to None and skip BT evaluation.
-                        if (store.EnemyIsDecoy[enemyId])
-                        {
-                            actionEnum = EnemyActionType.None;
-                            store.SetEnemyActionEnum(enemyId, actionEnum);
-                            _lastActionCache[enemyId] = actionEnum;
-                            continue;
-                        }
-
-                        // Free-Roam enemies (Round 84): off-path monsters skip the BT entirely.
-                        // Their behavior is steered by WanderRoamSystem (target selection) and
-                        // EnemyMovementSystem's Wandering action branch (position update).
-                        // Skipping BT here keeps the per-frame cost for free-roam enemies at
-                        // O(1) instead of the full BT evaluation cost, which is important when
-                        // a wave of 100+ free-roam enemies is on the field.
-                        if (store.EnemyIsFreeRoam[enemyId])
-                        {
-                            actionEnum = EnemyActionType.Wandering;
-                            store.SetEnemyActionEnum(enemyId, actionEnum);
-                            _lastActionCache[enemyId] = actionEnum;
-                            continue;
-                        }
-
-                        if (cachedBt != null)
-                        {
-                            action = BTCachedTreeEvaluator.EvaluateWithEnumAndAbility(
-                                cachedBt, enemyId, store, playerId, currentTurn,
-                                out actionEnum, out abilityId);
-                        }
-                        else
-                        {
-                            string monsterType = store.GetEnemyTypeName(enemyId);
-                            if (string.IsNullOrEmpty(monsterType))
-                                monsterType = store.GetName(enemyId);
-                            cachedBt = gameConfig.GetCachedBehaviorTree(monsterType);
-                            if (cachedBt != null)
-                            {
-                                action = BTCachedTreeEvaluator.EvaluateWithEnumAndAbility(
-                                    cachedBt, enemyId, store, playerId, currentTurn,
-                                    out actionEnum, out abilityId);
-                            }
-                            else
-                            {
-                                action = GetFallbackAction(enemyId);
-                                actionEnum = StringToActionEnum(action);
-                            }
-                        }
-                        store.SetEnemyActionEnum(enemyId, actionEnum);
-                        store.EnemyCastAbilityId[enemyId] = abilityId;
-
-                        StoreBtCacheKey(enemyId, cachedBt, enemyHealth,
-                            chargeCounter, stunFlag, stunDuration);
-                        _lastActionCache[enemyId] = actionEnum;
-                        _lastActionStringCache[enemyId] = action;
-
-                        // Collect attack events
-                        if (actionEnum == EnemyActionType.AttackMelee ||
-                            actionEnum == EnemyActionType.RangedAttack ||
-                            actionEnum == EnemyActionType.ChargeAttack)
-                        {
-                            float param = (actionEnum == EnemyActionType.ChargeAttack)
-                                ? store.EnemyChargeParam[enemyId] : 0f;
-                            collect.Attacks.Add(new AttackEvent
-                            {
-                                EnemyId = enemyId,
-                                ActionType = actionEnum,
-                                Param = param
-                            });
-                        }
-                        else if (IsAbilityAction(actionEnum))
-                        {
-                            collect.AbilityActions.Add(new AttackEvent { EnemyId = enemyId, ActionType = actionEnum });
-                        }
+                        CollectEnemyDecision(enemyId, cachedBt, enemyHealth, enemyMaxHealth, chargeCounter, collect);
                     }
                 });
             }

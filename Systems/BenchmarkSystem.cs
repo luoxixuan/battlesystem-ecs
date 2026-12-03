@@ -252,6 +252,9 @@ namespace BattleSystemECS.Systems
             _gridOverflow0 = store.SpatialGrid.OverflowCount;
         }
 
+        internal static bool IsFixedPopulationCapacityValid(long damageDropped, long resourceDropped, int gridOverflow)
+            => damageDropped == 0 && resourceDropped == 0 && gridOverflow == 0;
+
         private void WriteFixedPopulationReport(int expected, int frames, double msTotal)
         {
             _populationEnd = store.GetActiveEnemyCount();
@@ -264,7 +267,7 @@ namespace BattleSystemECS.Systems
             int triggerAborts = store.GameplayTriggersRuntime.LoopAborts - _triggerAborts0;
             int gridOverflow = store.SpatialGrid.OverflowCount - _gridOverflow0;
             // triggerAborts 是触发器循环防护（MaxEventsPerFrame）的中止次数，仅报告，不计入有效性。
-            bool capacityValid = damageDropped == 0 && resourceDropped == 0;
+            bool capacityValid = IsFixedPopulationCapacityValid(damageDropped, resourceDropped, gridOverflow);
             bool valid = populationValid && capacityValid;
             double fps = 1000.0 / (msTotal / frames);
             Console.WriteLine($"[BENCHMARK] Contract: fixed-population {expected} alive × {frames} frames (high-HP, speed 0, no extra waves)");
@@ -273,8 +276,10 @@ namespace BattleSystemECS.Systems
             Console.WriteLine($"[BENCHMARK] Throughput: {fps:F0} FPS  ({msTotal/frames:F2} ms/frame)");
             if (!populationValid)
                 Console.WriteLine("[BENCHMARK] INVALID: population drifted; FPS is not a 10K-load measurement.");
-            if (!capacityValid)
+            if (damageDropped != 0 || resourceDropped != 0)
                 Console.WriteLine("[BENCHMARK] INVALID: damage/resource requests were dropped for capacity; FPS does not measure the full combat load.");
+            if (gridOverflow != 0)
+                Console.WriteLine("[BENCHMARK] INVALID: spatial-grid insertions were dropped for capacity; FPS does not measure the full combat load.");
         }
 
         private BenchmarkExecutionEvidence Dispatch(BenchmarkScenarioDefinition definition)
