@@ -1301,8 +1301,12 @@ namespace BattleSystemECS.Systems
                             break;
 
                         case TowerType.Tesla:
-                            // Chain lightning: collect primary target for serial chain resolution.
+                            // Chain lightning: primary target takes base damage like every other
+                            // tower (via _damageQueue, applied in the basic damage phase before
+                            // chain resolution), plus serial chain resolution. Hops never re-hit
+                            // the primary (marked hit in ResolveChainHops), so no double-hit.
                             // ResolveTeslaChainLightning() finds nearest neighbors and chains up to 2 hops at 70% decay.
+                            collect.Damage.Add((bestTarget, baseDmg, store.PlayerEntityId, towerId));
                             collect.Chain.Add((0, bestTarget, baseDmg, store.PlayerEntityId, towerId));
                             break;
 
