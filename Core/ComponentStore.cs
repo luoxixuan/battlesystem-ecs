@@ -250,6 +250,7 @@ namespace BattleSystemECS.Core
         private readonly ConcurrentStack<int> freeEntityIds = new ConcurrentStack<int>();
         private readonly Dictionary<int, string> entityNames = new Dictionary<int, string>();
         private readonly object entityNamesLock = new object(); // H-1: thread-safe access to entityNames
+        private readonly int[] _entityNameVersions = new int[MAX_ENTITIES];
         private readonly object activeIdsLock = new object(); // BUG-2: thread-safe _activeEnemyIds/_activeTowerIds removal
 
         // For test setup only — use AddEnemy() / DestroyEntity() in production code
@@ -1506,8 +1507,13 @@ namespace BattleSystemECS.Core
             lock (entityNamesLock)
             {
                 entityNames[entityId] = name;
+                if (IsValidEntity(entityId))
+                    Interlocked.Increment(ref _entityNameVersions[entityId]);
             }
         }
+
+        // 缓存同时校验实体 generation，避免槽位回收后复用旧名字对应的决策。
+        internal int GetEntityNameVersion(int entityId) => Volatile.Read(ref _entityNameVersions[entityId]);
 
         // ==================== 位置组件访问 ====================
 

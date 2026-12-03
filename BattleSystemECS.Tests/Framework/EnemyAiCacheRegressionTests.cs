@@ -74,6 +74,106 @@ namespace BattleSystemECS.Tests.Framework
         }
 
         [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void WarmUnnamedFallbackDecisionsHaveNoPerEnemyAllocation(bool configuredTree)
+        {
+            // Bug 回归：未命名敌人的缓存命中不应构造默认名字。
+            var ai = MakeAi(Player(p => { p.X = 8f; p.Y = 8f; }));
+            var enemies = new int[32];
+            for (int i = 0; i < enemies.Length; i++)
+                enemies[i] = Enemy(e => e.Name = null!);
+            const string explicitName = "NamedEnemy";
+            if (configuredTree)
+            {
+                var tree = ActionTree("move_to_target");
+                foreach (int enemy in enemies) Config.BehaviorTrees[Store.GetName(enemy)] = tree;
+                Config.BehaviorTrees[explicitName] = tree;
+            }
+
+            long unnamedBytes = MeasureWarmTicks();
+            // 用同样的敌人和帧数扣除 Update 自身的固定分配。
+            foreach (int enemy in enemies)
+                Store.SetEntityName(enemy, explicitName);
+            long namedBytes = MeasureWarmTicks();
+
+            Assert.Equal(namedBytes, unnamedBytes);
+            Assert.All(enemies, id => Assert.Equal(EnemyActionType.MoveToTarget, Store.GetEnemyActionEnum(id)));
+
+            long MeasureWarmTicks()
+            {
+                for (int i = 0; i < 32; i++) Tick(ai, i);
+                long before = System.GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 32; i++) Tick(ai, i + 32);
+                return System.GC.GetAllocatedBytesForCurrentThread() - before;
+            }
+        }
+
+        [Fact]
+        public void FallbackTreeLookupTracksExplicitNameAndTypeChanges()
+        {
+            // Bug 回归：无挂载行为树时，缓存必须随名字与类型变化失效。
+            var ai = MakeAi(Player(p => { p.X = 8f; p.Y = 8f; }));
+            int enemy = Enemy(e => e.Name = null!);
+            string defaultName = Store.GetName(enemy);
+            Config.BehaviorTrees[defaultName] = ActionTree("none");
+            Config.BehaviorTrees["Passive"] = ActionTree("none");
+            Config.BehaviorTrees["Moving"] = ActionTree("move_to_target");
+
+            Tick(ai, 1);
+            Assert.Equal(EnemyActionType.None, Store.GetEnemyActionEnum(enemy));
+
+            Store.SetEntityName(enemy, "Moving");
+            Tick(ai, 2);
+            Assert.Equal(EnemyActionType.MoveToTarget, Store.GetEnemyActionEnum(enemy));
+
+            Store.EnemyTypeName[enemy] = "Passive";
+            Tick(ai, 3);
+            Assert.Equal(EnemyActionType.None, Store.GetEnemyActionEnum(enemy));
+
+            Store.EnemyTypeName[enemy] = null!;
+            Tick(ai, 4);
+            Assert.Equal(EnemyActionType.MoveToTarget, Store.GetEnemyActionEnum(enemy));
+
+            Store.SetEntityName(enemy, "Passive");
+            Tick(ai, 5);
+            Assert.Equal(EnemyActionType.None, Store.GetEnemyActionEnum(enemy));
+
+            Store.SetEntityName(enemy, null!);
+            Tick(ai, 6);
+            Assert.Equal(EnemyActionType.MoveToTarget, Store.GetEnemyActionEnum(enemy));
+        }
+
+        [Fact]
+        public void RecycledUnnamedSlotResolvesFallbackTreeForNewGeneration()
+        {
+            // Bug 回归：相同槽位和输入的新实体必须重新查找行为树。
+            var ai = MakeAi(Player(p => { p.X = 8f; p.Y = 8f; }));
+            int enemy = Enemy(e => e.Name = null!);
+            Tick(ai, 1);
+            Assert.Equal(EnemyActionType.MoveToTarget, Store.GetEnemyActionEnum(enemy));
+
+            Config.BehaviorTrees[Store.GetName(enemy)] = ActionTree("none");
+            Tick(ai, 2);
+            Assert.Equal(EnemyActionType.MoveToTarget, Store.GetEnemyActionEnum(enemy));
+
+            Store.DestroyEntity(enemy);
+            int replacement = Enemy(e => e.Name = null!);
+            Assert.Equal(enemy, replacement);
+            Tick(ai, 3);
+            Assert.Equal(EnemyActionType.None, Store.GetEnemyActionEnum(replacement));
+        }
+
+        private static BehaviorTreeDef ActionTree(string action) => new BehaviorTreeDef
+        {
+            RootId = "root",
+            Nodes = new Dictionary<string, BTNodeDef>
+            {
+                ["root"] = new BTNodeDef { Type = "Action", Action = action }
+            }
+        };
+
+        [Theory]
         [InlineData(2)]
         [InlineData(600)]
         public void PolymorphTicksAndExpiresDespiteWarmDecisionCache(int enemyCount)
@@ -99,6 +199,43 @@ namespace BattleSystemECS.Tests.Framework
             Assert.False(Store.EnemyIsPolymorphed[target]);
             Assert.Equal(1f, Store.EnemyPolymorphDamageTakenMultiplier[target]);
             Assert.Equal(EnemyActionType.MoveToTarget, Store.GetEnemyActionEnum(target));
+        }
+
+        [Theory]
+        [InlineData(2)]
+        [InlineData(600)]
+        public void PolymorphTicksAndExpiresWhileDecoyOrStunKeepsActionNone(int enemyCount)
+        {
+            // Bug 回归：替身和眩晕的动作覆盖不能暂停变形计时。
+            var ai = MakeAi(Player(p => { p.X = 8f; p.Y = 8f; }));
+            int decoy = Enemy();
+            int stunned = Enemy();
+            for (int i = 2; i < enemyCount; i++) Enemy();
+            Tick(ai, 1);
+
+            Store.EnemyIsDecoy[decoy] = true;
+            Store.EnemyDecoyLifetimeLeft[decoy] = 10f;
+            Store.EnemyStunFlag[stunned] = true;
+            int[] targets = { decoy, stunned };
+            foreach (int id in targets) Store.ApplyPolymorph(id, 2, 1.5f);
+
+            Tick(ai, 2);
+            Assert.All(targets, id =>
+            {
+                Assert.Equal(EnemyActionType.None, Store.GetEnemyActionEnum(id));
+                Assert.Equal(1f, Store.EnemyPolymorphDurationLeft[id]);
+                Assert.Equal(1.5f, Store.EnemyPolymorphDamageTakenMultiplier[id]);
+            });
+
+            Tick(ai, 3);
+            Assert.All(targets, id =>
+            {
+                Assert.Equal(EnemyActionType.None, Store.GetEnemyActionEnum(id));
+                Assert.False(Store.EnemyIsPolymorphed[id]);
+                Assert.Equal(0f, Store.EnemyPolymorphDurationLeft[id]);
+                Assert.Equal(1f, Store.EnemyPolymorphDamageTakenMultiplier[id]);
+            });
+            Assert.True(Store.EnemyActive[decoy]);
         }
 
         [Fact]

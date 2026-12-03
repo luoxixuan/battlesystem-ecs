@@ -91,7 +91,8 @@ namespace BattleSystemECS.Systems
         private readonly float[] _enemyPosYCache = new float[ComponentStore.MAX_ENTITIES];
         private readonly bool[] _enemyAttackReadyCache = new bool[ComponentStore.MAX_ENTITIES];
         private readonly BTCachedTree[] _enemyBtCache = new BTCachedTree[ComponentStore.MAX_ENTITIES];
-        private readonly string[] _enemyTypeNameCache = new string[ComponentStore.MAX_ENTITIES];
+        private readonly (string MonsterType, int NameVersion, BTInputMask Mask)[] _enemyFallbackCache =
+            new (string, int, BTInputMask)[ComponentStore.MAX_ENTITIES];
 
         public EnemyAISystem(ComponentStore store, IRenderer logger, int playerId, GameConfig gameConfig,
             global::BattleSystemECS.Content.Contracts.IEnemyAbilityCommandPort enemyAbilitySystem, global::BattleSystemECS.Content.Contracts.ICombatTuningView techTreeSystem = null,
@@ -136,16 +137,28 @@ namespace BattleSystemECS.Systems
         private static BTInputMask GetBtInputMask(BTCachedTree tree) =>
             tree == null ? BTInputMask.Position : tree.InputMaskComputed ? tree.InputMask : BTInputMask.All;
 
-        private bool IsBtCacheHit(BTCachedTree tree, int enemyId, int generation,
+        private bool IsBtCacheHit(BTCachedTree attachedTree, int enemyId, int generation,
+            (string MonsterType, int NameVersion) fallbackKey,
             float enemyHealth, float enemyMaxHealth, int chargeCounter)
         {
             if (generation == 0 || _enemyGenerationCache[enemyId] != generation ||
-                !ReferenceEquals(_enemyBtCache[enemyId], tree))
+                !ReferenceEquals(_enemyBtCache[enemyId], attachedTree))
                 return false;
 
-            BTInputMask mask = GetBtInputMask(tree);
-            if (tree == null && !ReferenceEquals(_enemyTypeNameCache[enemyId], GetBehaviorTreeName(enemyId)))
-                return false;
+            BTInputMask mask;
+            if (attachedTree == null)
+            {
+                var cachedFallback = _enemyFallbackCache[enemyId];
+                if (!ReferenceEquals(cachedFallback.MonsterType, fallbackKey.MonsterType) ||
+                    cachedFallback.NameVersion != fallbackKey.NameVersion)
+                    return false;
+                mask = cachedFallback.Mask;
+            }
+            else
+            {
+                mask = GetBtInputMask(attachedTree);
+            }
+
             if ((mask & BTInputMask.Position) != 0 &&
                 (_playerPositionVersionCache[enemyId] != _playerPositionVersion ||
                  _enemyPosXCache[enemyId] != store.PositionX[enemyId] ||
@@ -163,20 +176,14 @@ namespace BattleSystemECS.Systems
             return true;
         }
 
-        private string GetBehaviorTreeName(int enemyId)
-        {
-            string monsterType = store.GetEnemyTypeName(enemyId);
-            return string.IsNullOrEmpty(monsterType) ? store.GetName(enemyId) : monsterType;
-        }
-
-        private void StoreBtCacheKey(int enemyId, int generation, BTCachedTree tree,
+        private void StoreBtCacheKey(int enemyId, int generation, BTCachedTree attachedTree,
+            (string MonsterType, int NameVersion) fallbackKey, BTInputMask mask,
             float enemyHealth, float enemyMaxHealth, int chargeCounter)
         {
-            BTInputMask mask = GetBtInputMask(tree);
             _enemyGenerationCache[enemyId] = generation;
-            _enemyBtCache[enemyId] = tree;
-            if (tree == null)
-                _enemyTypeNameCache[enemyId] = GetBehaviorTreeName(enemyId);
+            _enemyBtCache[enemyId] = attachedTree;
+            if (attachedTree == null)
+                _enemyFallbackCache[enemyId] = (fallbackKey.MonsterType, fallbackKey.NameVersion, mask);
             if ((mask & BTInputMask.Position) != 0)
             {
                 _enemyPosXCache[enemyId] = store.PositionX[enemyId];
@@ -197,23 +204,15 @@ namespace BattleSystemECS.Systems
         // Both the sequential and parallel paths apply live control state before using a cached decision.
         private bool TryGetControlledAction(int enemyId, out EnemyActionType action)
         {
+            bool polymorphed = TickPolymorph(enemyId);
             action = EnemyActionType.None;
             if (store.EnemyStunFlag[enemyId] || store.EnemyIsDecoy[enemyId])
                 return true;
 
-            if (store.EnemyIsPolymorphed[enemyId])
+            if (polymorphed)
             {
-                float left = store.EnemyPolymorphDurationLeft[enemyId] - _currentDeltaTime;
-                if (left > 0f)
-                {
-                    store.EnemyPolymorphDurationLeft[enemyId] = left;
-                    action = EnemyActionType.Polymorphed;
-                    return true;
-                }
-
-                store.EnemyPolymorphDurationLeft[enemyId] = 0f;
-                store.EnemyIsPolymorphed[enemyId] = false;
-                store.EnemyPolymorphDamageTakenMultiplier[enemyId] = 1f;
+                action = EnemyActionType.Polymorphed;
+                return true;
             }
 
             if (!store.EnemyIsFreeRoam[enemyId]) return false;
@@ -221,7 +220,24 @@ namespace BattleSystemECS.Systems
             return true;
         }
 
-        private void CollectEnemyDecision(int enemyId, BTCachedTree tree, float enemyHealth,
+        private bool TickPolymorph(int enemyId)
+        {
+            if (!store.EnemyIsPolymorphed[enemyId]) return false;
+
+            float left = store.EnemyPolymorphDurationLeft[enemyId] - _currentDeltaTime;
+            if (left > 0f)
+            {
+                store.EnemyPolymorphDurationLeft[enemyId] = left;
+                return true;
+            }
+
+            store.EnemyPolymorphDurationLeft[enemyId] = 0f;
+            store.EnemyIsPolymorphed[enemyId] = false;
+            store.EnemyPolymorphDamageTakenMultiplier[enemyId] = 1f;
+            return false;
+        }
+
+        private void CollectEnemyDecision(int enemyId, BTCachedTree attachedTree, float enemyHealth,
             float enemyMaxHealth, int chargeCounter, EnemyAiCollectBuffer collect)
         {
             if (TryGetControlledAction(enemyId, out var actionEnum))
@@ -232,16 +248,24 @@ namespace BattleSystemECS.Systems
             }
 
             int generation = store.GetEntityHandle(enemyId).Generation;
+            (string MonsterType, int NameVersion) fallbackKey = default;
+            if (attachedTree == null)
+            {
+                string monsterType = store.GetEnemyTypeName(enemyId);
+                fallbackKey = (monsterType, monsterType.Length == 0 ? store.GetEntityNameVersion(enemyId) : 0);
+            }
+
             string abilityId;
-            if (IsBtCacheHit(tree, enemyId, generation, enemyHealth, enemyMaxHealth, chargeCounter))
+            if (IsBtCacheHit(attachedTree, enemyId, generation, fallbackKey, enemyHealth, enemyMaxHealth, chargeCounter))
             {
                 actionEnum = _lastActionCache[enemyId];
                 abilityId = _lastAbilityIdCache[enemyId];
             }
             else
             {
-                // Config fallback trees keep their existing live lookup when there is no attached tree.
-                tree ??= gameConfig.GetCachedBehaviorTree(GetBehaviorTreeName(enemyId));
+                // 仅缓存未命中时查找配置树，保留类型优先与默认名字回退。
+                BTCachedTree tree = attachedTree ?? gameConfig.GetCachedBehaviorTree(
+                    fallbackKey.MonsterType.Length == 0 ? store.GetName(enemyId) : fallbackKey.MonsterType);
                 string action;
                 if (tree != null)
                     action = BTCachedTreeEvaluator.EvaluateWithEnumAndAbility(tree, enemyId, store,
@@ -252,7 +276,8 @@ namespace BattleSystemECS.Systems
                     actionEnum = StringToActionEnum(action);
                     abilityId = null;
                 }
-                StoreBtCacheKey(enemyId, generation, tree, enemyHealth, enemyMaxHealth, chargeCounter);
+                StoreBtCacheKey(enemyId, generation, attachedTree, fallbackKey, GetBtInputMask(tree),
+                    enemyHealth, enemyMaxHealth, chargeCounter);
                 _lastActionCache[enemyId] = actionEnum;
                 _lastActionStringCache[enemyId] = action;
                 _lastAbilityIdCache[enemyId] = abilityId;
