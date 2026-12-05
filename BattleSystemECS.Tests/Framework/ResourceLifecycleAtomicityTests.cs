@@ -125,12 +125,12 @@ namespace BattleSystemECS.Tests.Framework
             }
         }
 
-[Theory]
+        [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public void DeathRewardBatchKeepsFactOrderingClampsAndLeavesCallbacksOutsideLock(bool batch)
+        public void DeathRewardsKeepFactOrderingClampsAndLeaveCallbacksOutsideLock(bool queueInSequenceOrder)
         {
-            using var store = new ComponentStore { EnableDeathBatchSync = batch, WaveGoldDecayRate = 0f };
+            using var store = new ComponentStore { WaveGoldDecayRate = 0f };
             const int player = 0;
             store.AddPlayer(player, 100f, 1f, 1f, 1);
             var source = store.GetEntityHandle(player);
@@ -145,8 +145,16 @@ namespace BattleSystemECS.Tests.Framework
             store.EnemyExecuteThreshold[first] = 0.5f;
             store.EnemyExecuteBonusGold[first] = 7f;
             store.EnemyExecuteBonusMana[first] = 8f;
-            store.QueueEnemyDeath(second, player, 102L, source);
-            store.QueueEnemyDeath(first, player, 101L, source);
+            if (queueInSequenceOrder)
+            {
+                store.QueueEnemyDeath(first, player, 101L, source);
+                store.QueueEnemyDeath(second, player, 102L, source);
+            }
+            else
+            {
+                store.QueueEnemyDeath(second, player, 102L, source);
+                store.QueueEnemyDeath(first, player, 101L, source);
+            }
 
             int callbackCount = 0;
             Task<float>? reentrantResource = null;
