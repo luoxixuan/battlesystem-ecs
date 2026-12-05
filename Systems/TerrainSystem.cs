@@ -32,9 +32,12 @@ namespace BattleSystemECS.Systems
             this.buffSystem = buffSystem;
         }
 
+        private readonly List<int> _deadLavaIds = new List<int>();
+
         public void SetTurn()
         {
-            var deadIds = new List<int>();
+            var deadIds = _deadLavaIds;
+            deadIds.Clear();
             foreach (var kvp in _lavaDotApplied)
             {
                 if (!store.EnemyActive[kvp.Key])

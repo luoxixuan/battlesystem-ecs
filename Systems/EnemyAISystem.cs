@@ -927,30 +927,25 @@ namespace BattleSystemECS.Systems
             if (string.IsNullOrEmpty(action))
                 return EnemyActionType.None;
 
-            string baseAction = action;
-            int underscoreIdx = action.LastIndexOf('_');
-            if (underscoreIdx > 0 && underscoreIdx < action.Length - 1)
-            {
-                string suffix = action.Substring(underscoreIdx + 1);
-                if (float.TryParse(suffix, out _))
-                    baseAction = action.Substring(0, underscoreIdx);
-            }
+            ReadOnlySpan<char> name = action.AsSpan();
+            int suffix = action.LastIndexOf('_');
+            if (suffix > 0 && suffix < action.Length - 1 &&
+                float.TryParse(name.Slice(suffix + 1),
+                    System.Globalization.NumberStyles.Float | System.Globalization.NumberStyles.AllowThousands,
+                    provider: null, out _))
+                name = name.Slice(0, suffix);
 
-            return baseAction switch
-            {
-                "move_to_target" => EnemyActionType.MoveToTarget,
-                "attack_melee" => EnemyActionType.AttackMelee,
-                "ranged_attack" => EnemyActionType.RangedAttack,
-                "charge_attack" => EnemyActionType.ChargeAttack,
-                "dodge" => EnemyActionType.Dodge,
-                "retreat" => EnemyActionType.Retreat,
-                "enemy_cast_stun" => EnemyActionType.StunAoe,
-                "enemy_cast_slow" => EnemyActionType.SlowAoe,
-                "enemy_cast_heal" => EnemyActionType.HealAllies,
-                "enemy_cast_stealth" => EnemyActionType.StealthAttack,
-                _ => EnemyActionType.None,
-            };
-
+            if (name.SequenceEqual("move_to_target".AsSpan())) return EnemyActionType.MoveToTarget;
+            if (name.SequenceEqual("attack_melee".AsSpan())) return EnemyActionType.AttackMelee;
+            if (name.SequenceEqual("ranged_attack".AsSpan())) return EnemyActionType.RangedAttack;
+            if (name.SequenceEqual("charge_attack".AsSpan())) return EnemyActionType.ChargeAttack;
+            if (name.SequenceEqual("dodge".AsSpan())) return EnemyActionType.Dodge;
+            if (name.SequenceEqual("retreat".AsSpan())) return EnemyActionType.Retreat;
+            if (name.SequenceEqual("enemy_cast_stun".AsSpan())) return EnemyActionType.StunAoe;
+            if (name.SequenceEqual("enemy_cast_slow".AsSpan())) return EnemyActionType.SlowAoe;
+            if (name.SequenceEqual("enemy_cast_heal".AsSpan())) return EnemyActionType.HealAllies;
+            if (name.SequenceEqual("enemy_cast_stealth".AsSpan())) return EnemyActionType.StealthAttack;
+            return EnemyActionType.None;
         }
 
         public void InvokeExecuteActionEnum(int enemyId, EnemyActionType actionEnum)

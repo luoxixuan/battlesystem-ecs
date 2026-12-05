@@ -125,7 +125,7 @@ namespace BattleSystemECS.Core.GAS
         }
 
         internal static GameplayEventReservation TryReserveAtomic(GameplayEventQueue firstQueue, int firstCount,
-            GameplayEventQueue secondQueue, int secondCount)
+            GameplayEventQueue secondQueue, int secondCount, GameplayEventReservation reusable = null)
         {
             if (firstQueue == null || secondQueue == null) throw new ArgumentNullException();
             if (ReferenceEquals(firstQueue, secondQueue)) throw new ArgumentException("queues must differ");
@@ -134,6 +134,13 @@ namespace BattleSystemECS.Core.GAS
             secondQueue.AssertOwnerThread();
             firstQueue.BeforeBatchPublish?.Invoke();
             secondQueue.BeforeBatchPublish?.Invoke();
+            if (reusable != null)
+            {
+                reusable.PrepareReusableBuffers(firstCount, secondCount);
+                if (!TryReserve(firstQueue, firstCount, secondQueue, secondCount)) return null;
+                reusable.Begin(firstQueue, firstCount, secondQueue, secondCount);
+                return reusable;
+            }
             GameplayEvent[] firstBuffer = null;
             GameplayEvent[] secondBuffer = null;
             try
@@ -167,14 +174,47 @@ namespace BattleSystemECS.Core.GAS
 
         internal sealed class GameplayEventReservation : IDisposable
         {
-            private readonly GameplayEventQueue _firstQueue, _secondQueue;
-            private readonly GameplayEvent[] _first, _second;
-            private readonly int _firstLength, _secondLength;
+            private GameplayEventQueue _firstQueue, _secondQueue;
+            private GameplayEvent[] _first, _second;
+            private int _firstLength, _secondLength;
             private int _firstCount, _secondCount;
             private int _state;
+            private readonly bool _reusable;
+
+            // A single owner keeps this reservation between death batches.
+            internal GameplayEventReservation(int firstCapacity, int secondCapacity)
+            {
+                _first = new GameplayEvent[firstCapacity];
+                _second = new GameplayEvent[secondCapacity];
+                _reusable = true;
+                _state = 2;
+            }
+
             internal GameplayEventReservation(GameplayEventQueue firstQueue, int firstCount, GameplayEvent[] first,
                 GameplayEventQueue secondQueue, int secondCount, GameplayEvent[] second)
-            { _firstQueue = firstQueue; _secondQueue = secondQueue; _firstLength = firstCount; _secondLength = secondCount; _first = first; _second = second; }
+            {
+                _first = first;
+                _second = second;
+                Begin(firstQueue, firstCount, secondQueue, secondCount);
+            }
+
+            internal void PrepareReusableBuffers(int first, int second)
+            {
+                if (!_reusable || _state != 2) throw new InvalidOperationException("reservation is already active");
+                if (_first.Length < first) Array.Resize(ref _first, Math.Max(first, _first.Length * 2));
+                if (_second.Length < second) Array.Resize(ref _second, Math.Max(second, _second.Length * 2));
+            }
+
+            internal void Begin(GameplayEventQueue firstQueue, int firstCount, GameplayEventQueue secondQueue, int secondCount)
+            {
+                _firstQueue = firstQueue;
+                _secondQueue = secondQueue;
+                _firstLength = firstCount;
+                _secondLength = secondCount;
+                _firstCount = 0;
+                _secondCount = 0;
+                _state = 0;
+            }
             [Conditional("DEBUG")]
             private void AssertOwnerThread()
             {
@@ -217,7 +257,17 @@ namespace BattleSystemECS.Core.GAS
             }
 
             private void Release() { _firstQueue._reservedCriticalSlots -= _firstLength; _secondQueue._reservedCriticalSlots -= _secondLength; }
-            private void ReturnBuffers() { _firstQueue._bufferPool.Return(_first, true); _secondQueue._bufferPool.Return(_second, true); }
+            private void ReturnBuffers()
+            {
+                if (_reusable)
+                {
+                    Array.Clear(_first, 0, _firstCount);
+                    Array.Clear(_second, 0, _secondCount);
+                    return;
+                }
+                _firstQueue._bufferPool.Return(_first, true);
+                _secondQueue._bufferPool.Return(_second, true);
+            }
             private void Complete(bool commit)
             {
                 try

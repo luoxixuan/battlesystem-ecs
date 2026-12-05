@@ -165,7 +165,23 @@ namespace BattleSystemECS.Core.GAS
         /// 原地改幅度。CaptureOnApply 也更新 Captured（叠层 Replace）；capturedMagnitude 为 NaN 时 Captured 跟 Magnitude。
         /// </summary>
         public bool RefreshModifier(int entityId, AttributeModifierHandle handle, float magnitude, float capturedMagnitude)
-        { foreach (var pair in _modifiers) if (pair.Key.Item1 == entityId) { var modifier = pair.Value.Find(m => m.Handle.Equals(handle)); if (modifier != null) { modifier.Magnitude = magnitude; modifier.Captured = float.IsNaN(capturedMagnitude) ? magnitude : capturedMagnitude; MarkDirty(entityId, pair.Key.Item2); return true; } } return false; }
+        {
+            foreach (var pair in _modifiers)
+            {
+                if (pair.Key.Item1 != entityId) continue;
+                var modifiers = pair.Value;
+                for (int i = 0; i < modifiers.Count; i++)
+                {
+                    var modifier = modifiers[i];
+                    if (!modifier.Handle.Equals(handle)) continue;
+                    modifier.Magnitude = magnitude;
+                    modifier.Captured = float.IsNaN(capturedMagnitude) ? magnitude : capturedMagnitude;
+                    MarkDirty(entityId, pair.Key.Item2);
+                    return true;
+                }
+            }
+            return false;
+        }
         public void MarkDirty(int entityId, AttributeKey key)
         {
             if (!_dirty.Add((entityId, key))) return;

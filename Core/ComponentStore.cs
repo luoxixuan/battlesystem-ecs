@@ -636,6 +636,8 @@ namespace BattleSystemECS.Core
 
         private int _preparedDeathReadIdx=-1;
         private int _preparedDeathWriteIdx=-1;
+        private readonly GameplayEventQueue.GameplayEventReservation _deathReservationStorage =
+            new GameplayEventQueue.GameplayEventReservation(256, 512);
         private GameplayEventQueue.GameplayEventReservation _deathReservation;
 
         internal void PrepareEnemiesKilledThisFrame()
@@ -688,7 +690,7 @@ namespace BattleSystemECS.Core
             {
                 int resNeed = CountDeathResourceFacts(_deathBatch, best);
                 _deathReservation = GameplayEventQueue.TryReserveAtomic(DamageResolver.Events, best,
-                    ResourceResolver.Events, resNeed);
+                    ResourceResolver.Events, resNeed, _deathReservationStorage);
                 if (_deathReservation == null)
                 {
                     for (int i = 0; i < pending; i++)
@@ -868,8 +870,8 @@ namespace BattleSystemECS.Core
             GameplayTriggersRuntime.NextEvents.AttachOwner(this);
             GameplayTriggersRuntime.AbortEvents.AttachOwner(this);
             // Initialize ping-pong death queue buffers
-            _deathQueue[0] = new List<DeathEntry>();
-            _deathQueue[1] = new List<DeathEntry>();
+            _deathQueue[0] = new List<DeathEntry>(256);
+            _deathQueue[1] = new List<DeathEntry>(256);
             // Initialize tower kill queue buffers
             _towerKillQueue[0] = new List<(int, int, int)>();
             _towerKillQueue[1] = new List<(int, int, int)>();

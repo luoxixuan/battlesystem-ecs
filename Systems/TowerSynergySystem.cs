@@ -27,7 +27,8 @@ namespace BattleSystemECS.Systems
         private List<SynergyConfig> _synergies = new List<SynergyConfig>();
 
         // SetTurn 时缓存的活跃塔列表（按 TowerType 分组）
-        private Dictionary<string, List<int>> _towersByType = new Dictionary<string, List<int>>();
+        private readonly Dictionary<TowerType, List<int>> _towersByType = new Dictionary<TowerType, List<int>>();
+        private readonly List<TowerType> _activeTypeOrder = new List<TowerType>();
 
         // SynergyConfig 模型（JSON 反序列化用）
         private class SynergyConfig
@@ -38,6 +39,22 @@ namespace BattleSystemECS.Systems
             public string Description { get; set; }
             public SynergyEffect Effect { get; set; }
             public int Threshold { get; set; }
+            internal TowerType FirstType;
+            internal TowerType SecondType;
+            internal bool HasUsableTypes;
+
+            internal void ResolveTypes()
+            {
+                HasUsableTypes = RequiredTypes != null && RequiredTypes.Length >= 2 &&
+                    TryGetCanonicalType(RequiredTypes[0], out FirstType) &&
+                    TryGetCanonicalType(RequiredTypes[1], out SecondType);
+            }
+
+            private static bool TryGetCanonicalType(string name, out TowerType type)
+            {
+                return Enum.TryParse(name, false, out type) && type != TowerType.Basic &&
+                    string.Equals(type.ToString(), name, StringComparison.Ordinal);
+            }
         }
 
         private class SynergyEffect
@@ -75,6 +92,7 @@ namespace BattleSystemECS.Systems
                 if (wrapper?.Synergies != null)
                 {
                     _synergies = wrapper.Synergies;
+                    foreach (var synergy in _synergies) synergy.ResolveTypes();
                     logger.Log($"[TowerSynergy] Loaded {_synergies.Count} synergy definitions.");
                 }
             }
@@ -94,17 +112,20 @@ namespace BattleSystemECS.Systems
         /// </summary>
         public void SetTurn()
         {
-            _towersByType.Clear();
+            for (int i = 0; i < _activeTypeOrder.Count; i++)
+                _towersByType[_activeTypeOrder[i]].Clear();
+            _activeTypeOrder.Clear();
 
-            foreach (var towerId in store.ActiveTowerIds)
+            var towerIds = store.ActiveTowerIds;
+            for (int i = 0; i < towerIds.Count; i++)
             {
+                int towerId = towerIds[i];
                 TowerType type = store.TowerType[towerId];
                 if (type == TowerType.Basic) continue;
-
-                string typeStr = type.ToString();
-                if (!_towersByType.ContainsKey(typeStr))
-                    _towersByType[typeStr] = new List<int>();
-                _towersByType[typeStr].Add(towerId);
+                if (!_towersByType.TryGetValue(type, out var group))
+                    _towersByType.Add(type, group = new List<int>(8));
+                if (group.Count == 0) _activeTypeOrder.Add(type);
+                group.Add(towerId);
             }
         }
 
@@ -127,11 +148,11 @@ namespace BattleSystemECS.Systems
             foreach (var synergy in _synergies)
             {
                 // 检查 requiredTypes 组合是否满足 threshold
-                if (!TryGetSynergyTowers(synergy.RequiredTypes, synergy.Threshold, out var towers))
+                if (!TryGetSynergyGroups(synergy, out var first, out var second))
                     continue;
 
                 // 应用协同效果
-                ApplySynergyEffect(synergy, towers);
+                ApplySynergyEffect(synergy, first, second);
             }
         }
 
@@ -340,9 +361,9 @@ namespace BattleSystemECS.Systems
             ResetAllTiers();
 
             // 按类型计算 tier
-            foreach (var kv in _towersByType)
+            for (int i = 0; i < _activeTypeOrder.Count; i++)
             {
-                var group = kv.Value;
+                var group = _towersByType[_activeTypeOrder[i]];
                 int count = group.Count;
                 int tier = 0;
                 if (count >= SynergyTierConfig.SynergyTier3Count) tier = 3;
@@ -376,72 +397,55 @@ namespace BattleSystemECS.Systems
         /// </summary>
         private void ResetAllTiers()
         {
-            foreach (var towerId in store.ActiveTowerIds)
+            var towerIds = store.ActiveTowerIds;
+            for (int i = 0; i < towerIds.Count; i++)
             {
+                int towerId = towerIds[i];
                 store.TowerSynergyTier[towerId] = 0;
                 store.TowerSynergyMultiplier[towerId] = 0f;
             }
         }
 
-        private bool TryGetSynergyTowers(string[] requiredTypes, int threshold, out List<int> towers)
+        private bool TryGetSynergyGroups(SynergyConfig synergy, out List<int> first, out List<int> second)
         {
-            towers = new List<int>();
-
-            // 对于 threshold=2 的协同，检查每对 requiredTypes
-            if (requiredTypes.Length >= 2)
-            {
-                var type1 = requiredTypes[0];
-                var type2 = requiredTypes[1];
-
-                if (!_towersByType.TryGetValue(type1, out var group1) ||
-                    !_towersByType.TryGetValue(type2, out var group2))
-                    return false;
-
-                // 简单计数：如果两个 group 的总塔数 >= threshold，则触发
-                int total = group1.Count + group2.Count;
-                if (total >= threshold)
-                {
-                    towers.AddRange(group1);
-                    towers.AddRange(group2);
-                    return true;
-                }
-            }
-
-            return false;
+            first = null;
+            second = null;
+            return synergy.HasUsableTypes &&
+                _towersByType.TryGetValue(synergy.FirstType, out first) && first.Count > 0 &&
+                _towersByType.TryGetValue(synergy.SecondType, out second) && second.Count > 0 &&
+                first.Count + second.Count >= synergy.Threshold;
         }
 
-        private void ApplySynergyEffect(SynergyConfig synergy, List<int> towers)
+        // Apply both groups in config order, including twice when both keys are the same.
+        private void ApplySynergyGroup(List<int> group, float bonusMultiplier)
         {
-            // bonusChainCount: 额外链式闪电弹射次数
+            for (int i = 0; i < group.Count; i++)
+            {
+                int towerId = group[i];
+                if (store.TowerIsDispelled[towerId]) continue;
+                float existing = store.GetTowerSynergyMultiplier(towerId);
+                store.SetTowerSynergyMultiplier(towerId, Math.Max(existing, bonusMultiplier));
+            }
+        }
+
+        private void ApplySynergyEffect(SynergyConfig synergy, List<int> first, List<int> second)
+        {
+            int count = first.Count + second.Count;
             if (synergy.Effect?.BonusChainCount > 0)
             {
-                foreach (var towerId in towers)
-                {
-                    // Skip towers that are dispelled (cannot receive new synergy buffs)
-                    if (store.TowerIsDispelled[towerId]) continue;
-
-                    // 对 Tesla 塔增加额外链式弹射（通过 multiplier 缩放链式伤害）
-                    // bonusChainCount 存储在 TowerSynergyMultiplier 中，供 TowerAttackSystem 读取
-                    float existingMult = store.GetTowerSynergyMultiplier(towerId);
-                    float bonusMult = 1.0f + (synergy.Effect.BonusChainCount * 0.1f); // 每额外1次链式弹射 +10% 伤害
-                    store.SetTowerSynergyMultiplier(towerId, Math.Max(existingMult, bonusMult));
-                }
-                logger.Log($"[TowerSynergy] {synergy.Name} activated ({towers.Count} towers), bonus chain count +{synergy.Effect.BonusChainCount}");
+                float bonus = 1.0f + (synergy.Effect.BonusChainCount * 0.1f);
+                ApplySynergyGroup(first, bonus);
+                ApplySynergyGroup(second, bonus);
+                if (logger?.IsLogEnabled == true)
+                    logger.Log($"[TowerSynergy] {synergy.Name} activated ({count} towers), bonus chain count +{synergy.Effect.BonusChainCount}");
             }
-
-            // dotDamageBonus: 火焰 DoT 伤害加成（针对 Frost+Firewall 组合）
             if (synergy.Effect?.DotDamageBonus > 0)
             {
-                foreach (var towerId in towers)
-                {
-                    // Skip towers that are dispelled (cannot receive new synergy buffs)
-                    if (store.TowerIsDispelled[towerId]) continue;
-
-                    float existingMult = store.GetTowerSynergyMultiplier(towerId);
-                    float bonusMult = 1.0f + synergy.Effect.DotDamageBonus; // DoT 伤害 +X%
-                    store.SetTowerSynergyMultiplier(towerId, Math.Max(existingMult, bonusMult));
-                }
-                logger.Log($"[TowerSynergy] {synergy.Name} activated ({towers.Count} towers), DoT damage +{synergy.Effect.DotDamageBonus:P0}");
+                float bonus = 1.0f + synergy.Effect.DotDamageBonus;
+                ApplySynergyGroup(first, bonus);
+                ApplySynergyGroup(second, bonus);
+                if (logger?.IsLogEnabled == true)
+                    logger.Log($"[TowerSynergy] {synergy.Name} activated ({count} towers), DoT damage +{synergy.Effect.DotDamageBonus:P0}");
             }
         }
     }

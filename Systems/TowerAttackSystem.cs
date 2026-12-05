@@ -2141,8 +2141,10 @@ namespace BattleSystemECS.Systems
             ResolveFragmentProjectiles();
 
             // Reset bounce hit counter at end of attack resolution for all active towers
-            foreach (var tid in store.ActiveTowerIds)
+            var onHitTowerIds = store.ActiveTowerIds;
+            for (int towerIndex = 0; towerIndex < onHitTowerIds.Count; towerIndex++)
             {
+                int tid = onHitTowerIds[towerIndex];
                 store.TowerBounceHitsRemaining[tid] = 0;
             }
 
@@ -2195,8 +2197,10 @@ namespace BattleSystemECS.Systems
         /// </summary>
         private void ApplyBleedStacks()
         {
-            foreach (int towerId in store.ActiveTowerIds)
+            var bleedTowerIds = store.ActiveTowerIds;
+            for (int towerIndex = 0; towerIndex < bleedTowerIds.Count; towerIndex++)
             {
+                int towerId = bleedTowerIds[towerIndex];
                 if (!store.TowerIsBleedTower[towerId]) continue;
 
                 float stacksPerHit = store.TowerBleedStacksPerHit[towerId];
@@ -2211,8 +2215,10 @@ namespace BattleSystemECS.Systems
                 int rangeSq = range * range;
 
                 // Get all enemies in range (no need to check "bestTarget" — bleed applies to all in range)
-                foreach (int enemyId in store.ActiveEnemyIds)
+                var bleedEnemyIds = store.ActiveEnemyIds;
+                for (int enemyIndex = 0; enemyIndex < bleedEnemyIds.Count; enemyIndex++)
                 {
+                    int enemyId = bleedEnemyIds[enemyIndex];
                     float ex = store.PositionX[enemyId];
                     float ey = store.PositionY[enemyId];
                     float dx = ex - tx;
@@ -2950,7 +2956,7 @@ namespace BattleSystemECS.Systems
             _onHitStateQueueIdx=writeIdx;
             _onHitStateQueue[writeIdx].Clear();
             List<(int enemyId,int towerId,float armorShred,int invulnFrames)> events=_onHitStateQueue[readIdx];
-            events.Sort(CompareOnHitState);
+            if (events.Count > 1) events.Sort(OnHitStateComparer.Instance);
             for(int i=0;i<events.Count;i++)
             {
                 var evt=events[i];
@@ -2966,11 +2972,15 @@ namespace BattleSystemECS.Systems
             events.Clear();
         }
 
-        private static int CompareOnHitState((int enemyId,int towerId,float armorShred,int invulnFrames) left,
-            (int enemyId,int towerId,float armorShred,int invulnFrames) right)
+        private sealed class OnHitStateComparer : IComparer<(int enemyId,int towerId,float armorShred,int invulnFrames)>
         {
-            int enemy=left.enemyId.CompareTo(right.enemyId);
-            return enemy!=0?enemy:left.towerId.CompareTo(right.towerId);
+            internal static readonly OnHitStateComparer Instance = new OnHitStateComparer();
+            public int Compare((int enemyId,int towerId,float armorShred,int invulnFrames) left,
+                (int enemyId,int towerId,float armorShred,int invulnFrames) right)
+            {
+                int enemy = left.enemyId.CompareTo(right.enemyId);
+                return enemy != 0 ? enemy : left.towerId.CompareTo(right.towerId);
+            }
         }
 
         private static double DeterministicRoll(int frame,int towerId,int enemyId,int salt)

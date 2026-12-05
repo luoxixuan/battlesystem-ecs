@@ -123,31 +123,26 @@ namespace BattleSystemECS.Systems
             // Global chance check
             if (store.Determinism.NextDouble() >= config.GlobalEventChance) return;
 
-            // Collect eligible events (weight-based selection)
+            // Keep config order and the same two RNG draws, without staging a list.
+            var events = config.Events;
             float totalWeight = 0f;
-            var eligible = new List<RandomEventDef>();
-
-            foreach (var evt in config.Events)
+            bool hasEligible = false;
+            for (int i = 0; i < events.Count; i++)
             {
-                if (evt.Weight <= 0f) continue;
-                if (evt.MinWave > 0 && currentWave < evt.MinWave) continue;
-                if (evt.MaxWave >= 0 && currentWave > evt.MaxWave) continue;
-                // Per-type cooldown (tracked via event def id as a proxy)
-                // Simple approach: only allow trigger if cooldown has passed
-                // We approximate this by using the global cooldown per player
-                eligible.Add(evt);
+                var evt = events[i];
+                if (!IsEligible(evt, currentWave)) continue;
+                hasEligible = true;
                 totalWeight += evt.Weight;
             }
+            if (!hasEligible || totalWeight <= 0f) return;
 
-            if (eligible.Count == 0 || totalWeight <= 0f) return;
-
-            // Weighted random selection
             float roll = (float)(store.Determinism.NextDouble() * totalWeight);
             float cumulative = 0f;
             RandomEventDef chosen = null;
-
-            foreach (var evt in eligible)
+            for (int i = 0; i < events.Count; i++)
             {
+                var evt = events[i];
+                if (!IsEligible(evt, currentWave)) continue;
                 cumulative += evt.Weight;
                 if (roll <= cumulative)
                 {
@@ -168,6 +163,10 @@ namespace BattleSystemECS.Systems
             _eventApplied[playerId] = false;
 
         }
+
+        private static bool IsEligible(RandomEventDef evt, int wave) =>
+            !(evt.Weight <= 0f || (evt.MinWave > 0 && wave < evt.MinWave) ||
+              (evt.MaxWave >= 0 && wave > evt.MaxWave));
 
         private void ApplyEvent(int playerId, int eventType)
         {

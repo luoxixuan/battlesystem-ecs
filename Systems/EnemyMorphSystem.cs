@@ -144,7 +144,7 @@ namespace BattleSystemECS.Systems
             store.EnemyBehaviorTree[enemyId] = gameConfig.GetCachedBehaviorTree(def.TargetMonsterType);
 
             // Log morph event (rate-limited to avoid spam)
-            if (renderer != null)
+            if (renderer?.IsLogEnabled == true)
             {
                 renderer.Log($"[MORPH] {sourceType} → {def.TargetMonsterType} (id={enemyId}) at {newHealth:F0}/{newMaxHealth:F0} HP");
             }
