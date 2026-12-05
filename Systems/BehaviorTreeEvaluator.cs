@@ -43,6 +43,7 @@ namespace BattleSystemECS.Systems
         // 构建期推导的输入依赖掩码；InputMaskComputed 为 false（手工构造的树）时调用方必须按 All 处理。
         public BTInputMask InputMask;
         public bool InputMaskComputed;
+        internal BTSimpleProgram? SimpleProgram;
     }
 
     public class BTCachedNode
@@ -60,6 +61,83 @@ namespace BattleSystemECS.Systems
         // 构建期映射的条件/运算符枚举（与 Condition/Operator 字符串同义；手工构造的节点为 Unknown/Lte）。
         public BTConditionKind ConditionEnum;
         public BTOperatorKind OperatorEnum;
+    }
+
+    /// <summary>A reference-free decision for Selector(Sequence(Condition, Action), Action).</summary>
+    internal readonly struct BTSimpleProgram
+    {
+        private readonly BTConditionKind kind;
+        private readonly BTOperatorKind op;
+        private readonly float value;
+        private readonly EnemyActionType whenTrue;
+        private readonly EnemyActionType whenFalse;
+
+        private BTSimpleProgram(BTCachedNode condition, EnemyActionType whenTrue, EnemyActionType whenFalse)
+        {
+            kind = condition.ConditionEnum;
+            op = condition.OperatorEnum;
+            value = condition.Value;
+            this.whenTrue = whenTrue;
+            this.whenFalse = whenFalse;
+        }
+
+        internal EnemyActionType Evaluate(int enemy, ComponentStore store, int player)
+        {
+            bool pass;
+            switch (kind)
+            {
+                case BTConditionKind.TargetInRange:
+                    pass = BTCachedTreeEvaluator.Compare(Distance(enemy, store, player), value, op);
+                    break;
+                case BTConditionKind.HealthBelow:
+                    float max = store.EnemyMaxHealth[enemy];
+                    pass = !(max <= 0f) &&
+                        BTCachedTreeEvaluator.Compare(store.EnemyHealth[enemy] / max, value, op);
+                    break;
+                case BTConditionKind.CanAttack:
+                    pass = store.IsEnemyAttackReady(enemy) &&
+                        BTCachedTreeEvaluator.Compare(Distance(enemy, store, player), 1.5f, op);
+                    break;
+                case BTConditionKind.IsCharging:
+                    pass = store.GetEnemyAIChargeCounter(enemy) > 0;
+                    break;
+                default:
+                    pass = false;
+                    break;
+            }
+            return pass ? whenTrue : whenFalse;
+        }
+
+        private static float Distance(int enemy, ComponentStore store, int player) =>
+            Math.Abs(store.PositionX[enemy] - store.PositionX[player]) +
+            Math.Abs(store.PositionY[enemy] - store.PositionY[player]);
+
+        // No ability ID or dodge suffix is available in the POD decision. Anything that
+        // could need either stays on the original cached interpreter path.
+        private static bool IsPlainAction(BTCachedNode node) =>
+            node.Type == BTNodeType.Action && !string.IsNullOrEmpty(node.Action) && node.AbilityId == null &&
+            (node.PrecomputedActionEnum == EnemyActionType.None ||
+             node.PrecomputedActionEnum == EnemyActionType.MoveToTarget ||
+             node.PrecomputedActionEnum == EnemyActionType.AttackMelee ||
+             node.PrecomputedActionEnum == EnemyActionType.RangedAttack ||
+             node.PrecomputedActionEnum == EnemyActionType.ChargeAttack ||
+             node.PrecomputedActionEnum == EnemyActionType.Retreat);
+
+        internal static BTSimpleProgram? Compile(BTCachedNode root, BTCachedNode[] nodes)
+        {
+            if (root == null || root.Type != BTNodeType.Selector || root.Children.Length != 2)
+                return null;
+            BTCachedNode sequence = nodes[root.Children[0]];
+            BTCachedNode fail = nodes[root.Children[1]];
+            if (sequence.Type != BTNodeType.Sequence || sequence.Children.Length != 2 || !IsPlainAction(fail))
+                return null;
+            BTCachedNode condition = nodes[sequence.Children[0]];
+            BTCachedNode pass = nodes[sequence.Children[1]];
+            if (condition.Type != BTNodeType.Condition || condition.ConditionEnum == BTConditionKind.Unknown ||
+                !IsPlainAction(pass))
+                return null;
+            return new BTSimpleProgram(condition, pass.PrecomputedActionEnum, fail.PrecomputedActionEnum);
+        }
     }
 
     // ============================================================
@@ -313,7 +391,7 @@ namespace BattleSystemECS.Systems
             }
         }
 
-        private static bool Compare(float lhs, float rhs, BTOperatorKind op)
+        internal static bool Compare(float lhs, float rhs, BTOperatorKind op)
         {
             return op switch
             {
@@ -468,6 +546,7 @@ namespace BattleSystemECS.Systems
             if (indexMap.TryGetValue(bt.RootId, out var rootIdx))
                 cached.Root = cached.Nodes[rootIdx];
 
+            cached.SimpleProgram = BTSimpleProgram.Compile(cached.Root, cached.Nodes);
             return cached;
         }
     }

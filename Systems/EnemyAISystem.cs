@@ -77,6 +77,8 @@ namespace BattleSystemECS.Systems
             = new List<BossPhaseChangedEvent>();
 
         // Cache only the BT decision. Per-frame controls and action execution are never cached.
+        internal bool EnableCompiledDecision { get; set; } = true;
+
         private long _playerPositionVersion;
         private readonly long[] _playerPositionVersionCache = new long[ComponentStore.MAX_ENTITIES];
         private readonly int[] _enemyGenerationCache = new int[ComponentStore.MAX_ENTITIES];
@@ -90,6 +92,7 @@ namespace BattleSystemECS.Systems
         private readonly float[] _enemyPosXCache = new float[ComponentStore.MAX_ENTITIES];
         private readonly float[] _enemyPosYCache = new float[ComponentStore.MAX_ENTITIES];
         private readonly bool[] _enemyAttackReadyCache = new bool[ComponentStore.MAX_ENTITIES];
+        private readonly bool[] _usedSimpleDecision = new bool[ComponentStore.MAX_ENTITIES];
         private readonly BTCachedTree[] _enemyBtCache = new BTCachedTree[ComponentStore.MAX_ENTITIES];
         private readonly (string MonsterType, int NameVersion, BTInputMask Mask)[] _enemyFallbackCache =
             new (string, int, BTInputMask)[ComponentStore.MAX_ENTITIES];
@@ -238,12 +241,23 @@ namespace BattleSystemECS.Systems
         }
 
         private void CollectEnemyDecision(int enemyId, BTCachedTree attachedTree, float enemyHealth,
-            float enemyMaxHealth, int chargeCounter, EnemyAiCollectBuffer collect)
+            float enemyMaxHealth, int chargeCounter, EnemyAiCollectBuffer collect, bool optimized)
         {
             if (TryGetControlledAction(enemyId, out var actionEnum))
             {
                 store.SetEnemyActionEnum(enemyId, actionEnum);
-                store.EnemyCastAbilityId[enemyId] = null;
+                if (!optimized || store.EnemyCastAbilityId[enemyId] != null)
+                    store.EnemyCastAbilityId[enemyId] = null;
+                return;
+            }
+
+            // Only a builder-verified attached tree may bypass the legacy memoization.
+            // Leave all memo keys and results untouched if this path is taken.
+            if (optimized && attachedTree?.SimpleProgram is BTSimpleProgram program)
+            {
+                if (!_usedSimpleDecision[enemyId])
+                    _usedSimpleDecision[enemyId] = true;
+                CommitEnemyDecision(enemyId, program.Evaluate(enemyId, store, playerId), null, collect, true);
                 return;
             }
 
@@ -255,8 +269,13 @@ namespace BattleSystemECS.Systems
                 fallbackKey = (monsterType, monsterType.Length == 0 ? store.GetEntityNameVersion(enemyId) : 0);
             }
 
+            // A slot coming back from the simple path must not revive a legacy result.
+            bool returningFromSimpleDecision = _usedSimpleDecision[enemyId];
+            if (returningFromSimpleDecision)
+                _usedSimpleDecision[enemyId] = false;
             string abilityId;
-            if (IsBtCacheHit(attachedTree, enemyId, generation, fallbackKey, enemyHealth, enemyMaxHealth, chargeCounter))
+            if (!returningFromSimpleDecision &&
+                IsBtCacheHit(attachedTree, enemyId, generation, fallbackKey, enemyHealth, enemyMaxHealth, chargeCounter))
             {
                 actionEnum = _lastActionCache[enemyId];
                 abilityId = _lastAbilityIdCache[enemyId];
@@ -279,12 +298,21 @@ namespace BattleSystemECS.Systems
                 StoreBtCacheKey(enemyId, generation, attachedTree, fallbackKey, GetBtInputMask(tree),
                     enemyHealth, enemyMaxHealth, chargeCounter);
                 _lastActionCache[enemyId] = actionEnum;
-                _lastActionStringCache[enemyId] = action;
-                _lastAbilityIdCache[enemyId] = abilityId;
+                if (!optimized || !ReferenceEquals(_lastActionStringCache[enemyId], action))
+                    _lastActionStringCache[enemyId] = action;
+                if (!optimized || !ReferenceEquals(_lastAbilityIdCache[enemyId], abilityId))
+                    _lastAbilityIdCache[enemyId] = abilityId;
             }
 
+            CommitEnemyDecision(enemyId, actionEnum, abilityId, collect, optimized);
+        }
+
+        private void CommitEnemyDecision(int enemyId, EnemyActionType actionEnum, string abilityId,
+            EnemyAiCollectBuffer collect, bool optimized)
+        {
             store.SetEnemyActionEnum(enemyId, actionEnum);
-            store.EnemyCastAbilityId[enemyId] = abilityId;
+            if (!optimized || !ReferenceEquals(store.EnemyCastAbilityId[enemyId], abilityId))
+                store.EnemyCastAbilityId[enemyId] = abilityId;
             if (actionEnum == EnemyActionType.AttackMelee ||
                 actionEnum == EnemyActionType.RangedAttack ||
                 actionEnum == EnemyActionType.ChargeAttack)
@@ -308,6 +336,7 @@ namespace BattleSystemECS.Systems
         {
             var activeEnemyIds = _activeEnemyList;
             int count = activeEnemyIds.Count;
+            bool optimized = EnableCompiledDecision;
 
             const int batchSize = 256;
             const int PARALLEL_MIN_ENEMIES = 500;
@@ -521,7 +550,7 @@ namespace BattleSystemECS.Systems
                             store.SetEnemyAttackDamage(enemyId, store.EnemyDamage[enemyId] * lsDmgMult);
                     }
 
-                    CollectEnemyDecision(enemyId, cachedBt, enemyHealth, enemyMaxHealth, chargeCounter, collect);
+                    CollectEnemyDecision(enemyId, cachedBt, enemyHealth, enemyMaxHealth, chargeCounter, collect, optimized);
                 }
             }
             else
@@ -706,7 +735,7 @@ namespace BattleSystemECS.Systems
                                 store.SetEnemyAttackDamage(enemyId, store.EnemyDamage[enemyId] * lsDmgMult);
                         }
 
-                        CollectEnemyDecision(enemyId, cachedBt, enemyHealth, enemyMaxHealth, chargeCounter, collect);
+                        CollectEnemyDecision(enemyId, cachedBt, enemyHealth, enemyMaxHealth, chargeCounter, collect, optimized);
                     }
                 });
             }
