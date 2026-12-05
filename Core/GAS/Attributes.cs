@@ -82,8 +82,10 @@ namespace BattleSystemECS.Core.GAS
         private readonly Dictionary<(int, AttributeKey), List<Modifier>> _modifiers = new Dictionary<(int, AttributeKey), List<Modifier>>();
         private readonly HashSet<(int, AttributeKey)> _dirty = new HashSet<(int, AttributeKey)>();
         private readonly List<(int, AttributeKey)> _pending = new List<(int, AttributeKey)>();
-        // Attribute mutations and cleanup run in the serial simulation phase.
-        private readonly List<(int, AttributeKey)> _keysToClear = new List<(int, AttributeKey)>(8);
+        // Union of live base, computed, dirty and modifier slots, indexed by entity.
+        // Common entity/key pairs need one bit, with exact sparse keys for everything else.
+        private ulong[] _ownedKeys = Array.Empty<ulong>();
+        private readonly Dictionary<int, HashSet<AttributeKey>> _sparseOwnedKeys = new Dictionary<int, HashSet<AttributeKey>>();
         private long _nextId, _sequence;
         // 热路径镜像：schema 定义按 key 数组缓存；_base 的稠密镜像（entity × key，值 + 存在位），
         // 每帧对全部实体的 SetBase 在值未变时免字典查询直接返回。_base 仍是唯一事实源，
@@ -116,11 +118,11 @@ namespace BattleSystemECS.Core.GAS
                 var next = _definitionByKey[key.Value].Clamp(value);
                 if (mirror < _mirrorPresent.Length && _mirrorPresent[mirror] && _mirrorBase[mirror].Equals(next)) return;
                 var mirroredSlot = (entityId, key);
-                _base[mirroredSlot] = next; _dirty.Add(mirroredSlot);
+                _base[mirroredSlot] = next; MarkDirty(entityId, key);
                 WriteMirror(mirror, next);
                 return;
             }
-            var d = _schema.Get(key); var slot = (entityId, key); var clamped = d.Clamp(value); if (_base.TryGetValue(slot, out var previous) && previous.Equals(clamped)) return; _base[slot] = clamped; _dirty.Add(slot);
+            var d = _schema.Get(key); var slot = (entityId, key); var clamped = d.Clamp(value); if (_base.TryGetValue(slot, out var previous) && previous.Equals(clamped)) return; _base[slot] = clamped; MarkDirty(entityId, key);
         }
         private int MirrorIndex(int entityId, AttributeKey key)
         {
@@ -154,50 +156,74 @@ namespace BattleSystemECS.Core.GAS
                 throw new InvalidOperationException("Unsupported modifier operation " + (int)definition.Operation + "; use Add/Percent/Override");
             var id = new AttributeModifierHandle(++_nextId); var value = definition.Snapshot == SnapshotPolicy.CaptureOnApply && !float.IsNaN(capturedMagnitude) ? capturedMagnitude : definition.Magnitude;
             var m = new Modifier { Handle = id, Key = definition.Attribute, Op = definition.Operation, Magnitude = definition.Magnitude, Captured = value, Snapshot = definition.Snapshot, Priority = definition.Priority, Sequence = ++_sequence };
-            var slot = (entityId, definition.Attribute); if (!_modifiers.TryGetValue(slot, out var list)) _modifiers[slot] = list = new List<Modifier>(); list.Add(m); _dirty.Add(slot); return id;
+            var slot = (entityId, definition.Attribute); if (!_modifiers.TryGetValue(slot, out var list)) _modifiers[slot] = list = new List<Modifier>(); list.Add(m); MarkDirty(entityId, definition.Attribute); return id;
         }
-        public bool RemoveModifier(int entityId, AttributeModifierHandle handle) { foreach (var pair in _modifiers) if (pair.Key.Item1 == entityId) { var index = pair.Value.FindIndex(m => m.Handle.Equals(handle)); if (index >= 0) { _dirty.Add(pair.Key); pair.Value.RemoveAt(index); return true; } } return false; }
+        public bool RemoveModifier(int entityId, AttributeModifierHandle handle) { foreach (var pair in _modifiers) if (pair.Key.Item1 == entityId) { var index = pair.Value.FindIndex(m => m.Handle.Equals(handle)); if (index >= 0) { MarkDirty(entityId, pair.Key.Item2); pair.Value.RemoveAt(index); return true; } } return false; }
         public bool RefreshModifier(int entityId, AttributeModifierHandle handle, float magnitude) =>
             RefreshModifier(entityId, handle, magnitude, float.NaN);
         /// <summary>
         /// 原地改幅度。CaptureOnApply 也更新 Captured（叠层 Replace）；capturedMagnitude 为 NaN 时 Captured 跟 Magnitude。
         /// </summary>
         public bool RefreshModifier(int entityId, AttributeModifierHandle handle, float magnitude, float capturedMagnitude)
-        { foreach (var pair in _modifiers) if (pair.Key.Item1 == entityId) { var modifier = pair.Value.Find(m => m.Handle.Equals(handle)); if (modifier != null) { modifier.Magnitude = magnitude; modifier.Captured = float.IsNaN(capturedMagnitude) ? magnitude : capturedMagnitude; _dirty.Add(pair.Key); return true; } } return false; }
-        public void MarkDirty(int entityId, AttributeKey key) => _dirty.Add((entityId, key));
+        { foreach (var pair in _modifiers) if (pair.Key.Item1 == entityId) { var modifier = pair.Value.Find(m => m.Handle.Equals(handle)); if (modifier != null) { modifier.Magnitude = magnitude; modifier.Captured = float.IsNaN(capturedMagnitude) ? magnitude : capturedMagnitude; MarkDirty(entityId, pair.Key.Item2); return true; } } return false; }
+        public void MarkDirty(int entityId, AttributeKey key)
+        {
+            if (!_dirty.Add((entityId, key))) return;
+            if ((uint)entityId < MaxMirroredEntities && (uint)key.Value < MaxMirroredKeys)
+            {
+                if (entityId >= _ownedKeys.Length)
+                    Array.Resize(ref _ownedKeys, Math.Max(entityId + 1, Math.Max(32, _ownedKeys.Length * 2)));
+                _ownedKeys[entityId] |= 1UL << key.Value;
+                return;
+            }
+
+            if (!_sparseOwnedKeys.TryGetValue(entityId, out var keys))
+                _sparseOwnedKeys.Add(entityId, keys = new HashSet<AttributeKey>());
+            keys.Add(key);
+        }
         /// <summary>基值是否等于 Clamp(value)（含存在性）；供 Debug 同步核对使用。</summary>
         internal bool BaseMatches(int entityId, AttributeKey key, float value)
             => _base.TryGetValue((entityId, key), out var current) && current.Equals(_schema.Get(key).Clamp(value));
         public void AggregateDirty() { _pending.Clear(); foreach (var slot in _dirty) _pending.Add(slot); _dirty.Clear(); for (int i = 0; i < _pending.Count; i++) Aggregate(_pending[i].Item1, _pending[i].Item2); }
         public void ClearEntity(int entityId)
         {
-            var keys = _keysToClear;
-            keys.Clear();
-            foreach (var pair in _base)
-                if (pair.Key.Item1 == entityId) keys.Add(pair.Key);
-            foreach (var pair in _computed)
-                if (pair.Key.Item1 == entityId && !keys.Contains(pair.Key)) keys.Add(pair.Key);
-            foreach (var key in _dirty)
-                if (key.Item1 == entityId && !keys.Contains(key)) keys.Add(key);
-            for (int i = 0; i < keys.Count; i++)
+            if ((uint)entityId < (uint)_ownedKeys.Length)
             {
-                var key = keys[i];
-                _base.Remove(key);
-                _computed.Remove(key);
-                _dirty.Remove(key);
+                ulong keys = _ownedKeys[entityId];
+                for (int key = 0; keys != 0; key++, keys >>= 1)
+                    if ((keys & 1UL) != 0) ClearSlot(entityId, new AttributeKey(key));
+                _ownedKeys[entityId] = 0;
             }
-            keys.Clear();
+
+            if (_sparseOwnedKeys.TryGetValue(entityId, out var sparse))
+            {
+                foreach (var key in sparse) ClearSlot(entityId, key);
+                _sparseOwnedKeys.Remove(entityId);
+            }
             ClearMirror(entityId);
-            foreach (var pair in _modifiers)
-                if (pair.Key.Item1 == entityId) pair.Value.Clear();
+        }
+
+        private void ClearSlot(int entityId, AttributeKey key)
+        {
+            var slot = (entityId, key);
+            _base.Remove(slot);
+            _computed.Remove(slot);
+            _dirty.Remove(slot);
+            // Keep the list in its slot: the same entity ID may immediately be reused.
+            if (_modifiers.TryGetValue(slot, out var modifiers)) modifiers.Clear();
         }
         public void ClearAllComputed() { _computed.Clear(); }
-        public void MarkAllDirty() { foreach (var pair in _base) _dirty.Add(pair.Key); foreach (var pair in _modifiers) _dirty.Add(pair.Key); }
+        public void MarkAllDirty()
+        {
+            foreach (var pair in _base) MarkDirty(pair.Key.Item1, pair.Key.Item2);
+            foreach (var pair in _modifiers) MarkDirty(pair.Key.Item1, pair.Key.Item2);
+        }
         public float GetComputed(int entityId, AttributeKey key, float fallback = 0f) { if (_dirty.Contains((entityId, key))) AggregateDirty(); return _computed.TryGetValue((entityId, key), out var value) ? value : fallback; }
         /// <summary>
         /// Lumio 公式：aggregated = (Base + ΣAdd) × max(PercentFloor, 1 + ΣPercent)；
         /// 有 winning Override 则覆盖（Add / Percent 全忽略），最后 Clamp。同 priority 时 Sequence 更大者胜。
         /// </summary>
+        // Every Aggregate call consumes a previously indexed dirty slot.
         private void Aggregate(int entityId, AttributeKey key)
         {
             var slot = (entityId, key);
