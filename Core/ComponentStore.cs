@@ -704,14 +704,12 @@ namespace BattleSystemECS.Core
             return true;
         }
 
-        internal void DispatchPreparedEnemyDeaths()
+        // Independently switchable for a matched benchmark against per-fact locking.
+        // Opt in until target-device P99 and mean show a repeatable improvement.
+        internal bool EnableDeathBatchSync { get; set; }
+
+        internal void StagePreparedEnemyDeathFacts(bool batchLockHeld)
         {
-            if(_preparedDeathReadIdx<0)
-            {
-                if (_deathResolveBlocked) return;
-                throw new InvalidOperationException("Death callbacks require a prepared death batch.");
-            }
-            int readIdx=_preparedDeathReadIdx;
             for (int i = 0; i < _preparedDeathCount; i++)
             {
                 var entry = _deathBatch[i];
@@ -729,7 +727,7 @@ namespace BattleSystemECS.Core
                 long killSequence = entry.Sequence == 0L ? ((long)CurrentFrame << 32) | (uint)enemyId : entry.Sequence;
                 void AddLifecycleGold(float amount)
                 {
-                    if (amount != 0f) ResourceResolver.StageLifecycleGold(playerId, amount, oldSource, killSequence, playerId, _deathReservation);
+                    if (amount != 0f) ResourceResolver.StageLifecycleGold(playerId, amount, oldSource, killSequence, playerId, _deathReservation, batchLockHeld);
                 }
                 goldReward = EnemyGoldReward[enemyId] * _goldKillMultiplier * _allIncomeMultKill;
                 goldReward *= PlayerComboGoldMult[playerId];
@@ -785,7 +783,7 @@ namespace BattleSystemECS.Core
                         // pattern used everywhere else for safe mana writes. Note that when
                         // PlayerMaxMana is 0 (uninitialized player), SetPlayerMana clamps to 0;
                         // this is the established convention across the codebase.
-                        ResourceResolver.StageLifecycleMana(playerId, execMana, oldSource, killSequence, playerId, _deathReservation);
+                        ResourceResolver.StageLifecycleMana(playerId, execMana, oldSource, killSequence, playerId, _deathReservation, batchLockHeld);
                     }
                     EnemyExecuted[enemyId] = true;
                 }
@@ -795,6 +793,17 @@ namespace BattleSystemECS.Core
                     GameplayEventType.KillConfirmed, oldSource, oldTarget,
                     killSequence, ownerPlayerId: playerId));
             }
+        }
+
+        internal void DispatchPreparedEnemyDeaths()
+        {
+            if(_preparedDeathReadIdx<0)
+            {
+                if (_deathResolveBlocked) return;
+                throw new InvalidOperationException("Death callbacks require a prepared death batch.");
+            }
+            int readIdx=_preparedDeathReadIdx;
+            if (_preparedDeathCount != 0) ResourceResolver.StagePreparedDeathBatch(EnableDeathBatchSync);
             // All required facts for the batch now exist. Public callbacks may re-enter
             // producers, but cannot starve a later death in this same commit.
             Exception callbackFailure = null;

@@ -428,17 +428,38 @@ namespace BattleSystemECS.Core.GAS
                 return applied;
             }
         }
+        // Only the sealed, callback-free facts pass is allowed under the resource lock.
+        // Reservations were acquired before this pass; dispatch and queue commit stay outside.
+        internal void StagePreparedDeathBatch(bool batch)
+        {
+            if (batch)
+            {
+                lock (_eventCommitLock) _store.StagePreparedEnemyDeathFacts(batchLockHeld: true);
+            }
+            else
+            {
+                _store.StagePreparedEnemyDeathFacts(batchLockHeld: false);
+            }
+        }
         internal float StageLifecycleGold(int playerId, float delta, EntityHandle source, long sequence, int ownerPlayerId,
+            GameplayEventQueue.GameplayEventReservation reservation, bool batchLockHeld)
+        {
+            if (batchLockHeld)
+            {
+                System.Diagnostics.Debug.Assert(Monitor.IsEntered(_eventCommitLock));
+                return StageLifecycleGoldLocked(playerId, delta, source, sequence, ownerPlayerId, reservation);
+            }
+            lock (_eventCommitLock)
+                return StageLifecycleGoldLocked(playerId, delta, source, sequence, ownerPlayerId, reservation);
+        }
+        private float StageLifecycleGoldLocked(int playerId, float delta, EntityHandle source, long sequence, int ownerPlayerId,
             GameplayEventQueue.GameplayEventReservation reservation)
         {
-            lock (_eventCommitLock)
-            {
-                if (!Valid(playerId) || ownerPlayerId < 0 || ownerPlayerId >= ComponentStore.MAX_PLAYERS || !Finite(delta)) return 0f;
-                float applied = ApplyGold(playerId, delta);
-                reservation.StageSecond(new GameplayEvent(GameplayEventType.ResourceChanged, source,
-                    _store.GetEntityHandle(playerId), sequence, ownerPlayerId: ownerPlayerId));
-                return applied;
-            }
+            if (!Valid(playerId) || ownerPlayerId < 0 || ownerPlayerId >= ComponentStore.MAX_PLAYERS || !Finite(delta)) return 0f;
+            float applied = ApplyGold(playerId, delta);
+            reservation.StageSecond(new GameplayEvent(GameplayEventType.ResourceChanged, source,
+                _store.GetEntityHandle(playerId), sequence, ownerPlayerId: ownerPlayerId));
+            return applied;
         }
         internal float ApplyLifecycleMana(int playerId, float delta, EntityHandle source, long sequence, int ownerPlayerId)
         {
@@ -454,16 +475,24 @@ namespace BattleSystemECS.Core.GAS
             }
         }
         internal float StageLifecycleMana(int playerId, float delta, EntityHandle source, long sequence, int ownerPlayerId,
+            GameplayEventQueue.GameplayEventReservation reservation, bool batchLockHeld)
+        {
+            if (batchLockHeld)
+            {
+                System.Diagnostics.Debug.Assert(Monitor.IsEntered(_eventCommitLock));
+                return StageLifecycleManaLocked(playerId, delta, source, sequence, ownerPlayerId, reservation);
+            }
+            lock (_eventCommitLock)
+                return StageLifecycleManaLocked(playerId, delta, source, sequence, ownerPlayerId, reservation);
+        }
+        private float StageLifecycleManaLocked(int playerId, float delta, EntityHandle source, long sequence, int ownerPlayerId,
             GameplayEventQueue.GameplayEventReservation reservation)
         {
-            lock (_eventCommitLock)
-            {
-                if (!Valid(playerId) || ownerPlayerId < 0 || ownerPlayerId >= ComponentStore.MAX_PLAYERS || !Finite(delta)) return 0f;
-                float applied = ApplyMana(playerId, delta);
-                reservation.StageSecond(new GameplayEvent(GameplayEventType.ResourceChanged, source,
-                    _store.GetEntityHandle(playerId), sequence, ownerPlayerId: ownerPlayerId));
-                return applied;
-            }
+            if (!Valid(playerId) || ownerPlayerId < 0 || ownerPlayerId >= ComponentStore.MAX_PLAYERS || !Finite(delta)) return 0f;
+            float applied = ApplyMana(playerId, delta);
+            reservation.StageSecond(new GameplayEvent(GameplayEventType.ResourceChanged, source,
+                _store.GetEntityHandle(playerId), sequence, ownerPlayerId: ownerPlayerId));
+            return applied;
         }
         private bool PublishResourceFact(GameplayEvent fact)
         {

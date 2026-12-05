@@ -1,6 +1,7 @@
 using BattleSystemECS.Core;
 using BattleSystemECS.Core.GAS;
 using BattleSystemECS.Components;
+using System;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -123,6 +124,59 @@ namespace BattleSystemECS.Tests.Framework
                 Assert.Equal(store.ResourceResolver.Events.Capacity, store.ResourceResolver.Events.Count);
             }
         }
+
+[Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void DeathRewardBatchKeepsFactOrderingClampsAndLeavesCallbacksOutsideLock(bool batch)
+        {
+            using var store = new ComponentStore { EnableDeathBatchSync = batch, WaveGoldDecayRate = 0f };
+            const int player = 0;
+            store.AddPlayer(player, 100f, 1f, 1f, 1);
+            var source = store.GetEntityHandle(player);
+            store.PlayerGold[player] = 0f;
+            store.PlayerMana[player] = 9f;
+            store.PlayerMaxMana[player] = 10f;
+
+            int first = store.AddEnemy(0, 0, 1f, 10f, 10f, 1f, 5, 1);
+            int second = store.AddEnemy(0, 0, 1f, 10f, 10f, 1f, 3, 1);
+            store.EnemyMarked[first] = true;
+            store.EnemyMarkedDamageBonus[first] = -2f; // +5 then -10 clamps to zero, before +7 execute.
+            store.EnemyExecuteThreshold[first] = 0.5f;
+            store.EnemyExecuteBonusGold[first] = 7f;
+            store.EnemyExecuteBonusMana[first] = 8f;
+            store.QueueEnemyDeath(second, player, 102L, source);
+            store.QueueEnemyDeath(first, player, 101L, source);
+
+            int callbackCount = 0;
+            Task<float>? reentrantResource = null;
+            store.OnEnemyKilled += (enemy, _) =>
+            {
+                callbackCount++;
+                Assert.Equal(10f, store.PlayerMana[player]);
+                Assert.Equal(0, store.DamageResolver.Events.Count);
+                if (enemy != first) return;
+
+                Assert.Equal(10f, store.PlayerGold[player]);
+                Assert.Equal(0, store.ResourceResolver.Events.Count);
+                // Another thread must be able to enter ResourceResolver while this callback executes.
+                // Waiting also makes the reentrant fact publication order deterministic.
+                reentrantResource = Task.Run(() => store.ResourceResolver.ApplyLifecycleGold(player, 2f, source, 200L, player));
+                Assert.True(SpinWait.SpinUntil(() => reentrantResource.IsCompleted, TimeSpan.FromSeconds(5)));
+                Assert.Equal(2f, reentrantResource.GetAwaiter().GetResult());
+            };
+
+            store.ResolveEnemiesKilledThisFrame();
+
+            Assert.Equal(2, callbackCount);
+            Assert.Equal(12f, store.PlayerGold[player]);
+            Assert.Equal(10f, store.PlayerMana[player]);
+            Assert.Equal(new long[] { 101, 102 }, Enumerable.Range(0, store.DamageResolver.Events.Count)
+                .Select(i => store.DamageResolver.Events.Get(i).Sequence));
+            Assert.Equal(new long[] { 200, 101, 101, 101, 101, 102 }, Enumerable.Range(0, store.ResourceResolver.Events.Count)
+                .Select(i => store.ResourceResolver.Events.Get(i).Sequence));
+        }
+
 
         [Fact]
         public void MassDeathOverEventCapacity_DrainsAcrossFramesWithoutDroppingKills()
