@@ -734,8 +734,8 @@ namespace BattleSystemECS.Core.GAS
         {
             for (int slot = _store.GetEffectCount(targetId) - 1; slot >= 0; slot--)
             {
-                if (!_store.TryGetActiveEffectAt(targetId, slot, out var active, out _, out _)) continue;
-                if (active.Source.Index == sourceId && active.SourceDeath == SourceDeathPolicy.Remove) Remove(active.Target, active.Handle);
+                if (_store.TryGetSourceDeathRemovalAt(targetId, slot, sourceId, out var target, out var handle))
+                    Remove(target, handle);
             }
         }
 

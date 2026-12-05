@@ -56,6 +56,22 @@ namespace BattleSystemECS.Core.GAS
             return true;
         }
 
+        // Resolve the slot generation, then inspect only runtime value fields.
+        // Neither the definition nor the legacy snapshot is copied into a managed out slot.
+        internal bool TryGetSourceDeathRemoval(EffectHandle slotHandle, int sourceId,
+            EntityHandle target, out EffectHandle removalHandle)
+        {
+            removalHandle = default;
+            if (!Handles.TryResolveReadOnly(slotHandle, out int index, out _)) return false;
+            ref readonly var runtime = ref _runtimePages[index / PageSize][index % PageSize];
+            // Cleanup has always matched the source index (not its generation).
+            if (runtime.Source.Index != sourceId || runtime.SourceDeath != SourceDeathPolicy.Remove ||
+                !runtime.Target.Equals(target))
+                return false;
+            removalHandle = runtime.Handle;
+            return true;
+        }
+
         public bool TryUpdate(EffectHandle handle, ActiveGameplayEffect runtime)
         {
             if (!Handles.TryResolveReadOnly(handle, out int index, out _)) return false;

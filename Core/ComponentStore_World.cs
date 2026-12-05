@@ -984,6 +984,19 @@ namespace BattleSystemECS.Core
                 && runtime.Target.Equals(GetEntityHandle(entityId));
         }
 
+        internal bool TryGetSourceDeathRemovalAt(int entityId, int slot, int sourceId,
+            out EntityHandle target, out EffectHandle removalHandle)
+        {
+            target = default;
+            removalHandle = default;
+            if (!IsValidEntity(entityId) || slot < 0 || slot >= ActiveEffectCount[entityId]) return false;
+            // Resolve the current target generation for each visited slot, not once per target:
+            // keep the same checks and observation point if removal edits the slot list.
+            target = GetEntityHandle(entityId);
+            return GameplayEffects.TryGetSourceDeathRemoval(_activeEffectHandles[entityId * MAX_ACTIVE_EFFECTS_PER_ENTITY + slot],
+                sourceId, target, out removalHandle);
+        }
+
         public bool TryGetActiveEffect(EntityHandle target, EffectHandle handle, out ActiveGameplayEffect runtime, out GameplayEffectDefinition definition, out LegacyEffectSnapshot snapshot)
         {
             runtime = default(ActiveGameplayEffect); definition = default(GameplayEffectDefinition); snapshot = default(LegacyEffectSnapshot);
