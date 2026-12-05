@@ -337,7 +337,7 @@ namespace BattleSystemECS.Core
         // to PHYSICAL damage (Magic / True damage still hits). Default false = inert
         // fast path. Set at AddEnemy + SetEnemyPhaser() when MonsterDef.IsPhaser. Stays
         // false for normal enemies so the damage hot path pays one bool read + branch.
-        public bool[] EnemyIsPhaser = new bool[MAX_ENTITIES];
+
         // EnemyPhaserInterval: seconds between phase cycles (e.g. 4.0 = every 4 seconds
         // the phaser enters phase for EnemyPhaserPhaseDuration). 0 = never auto-phase.
         // Set by SetEnemyPhaser() from MonsterDef.PhaserInterval JSON.
@@ -365,7 +365,7 @@ namespace BattleSystemECS.Core
         // EnemyIsBlinker: true if this enemy periodically "blinks forward" along the path
         // (ignoring tile collision), gaining 0.2s invulnerability during the blink. Default
         // false = inert fast path. Set at AddEnemy + SetEnemyBlinker() when MonsterDef.IsBlinker.
-        public bool[] EnemyIsBlinker = new bool[MAX_ENTITIES];
+
         // EnemyBlinkInterval: seconds between blinks (e.g. 3.0 = blinks forward every 3
         // seconds). 0 = never auto-blink. Set by SetEnemyBlinker() from MonsterDef.BlinkInterval.
         public float[] EnemyBlinkInterval = new float[MAX_ENTITIES];
@@ -441,7 +441,7 @@ namespace BattleSystemECS.Core
         //   2=Mountain Troll long). Determines default leap distance/damage/radius when 0.
         //   Decoupled from MonsterConfig class so a single bool/int flag can be set from any
         //   system (WaveSpawningSystem reads monsterConfig.Type and writes this int).
-        public int[] EnemyLeaperArchetype = new int[MAX_ENTITIES];
+
         // EnemyLeapDistance: max world-unit distance the leaper will travel in one leap.
         //   0 = not a leaper (zero-overhead default).
         public float[] EnemyLeapDistance = new float[MAX_ENTITIES];
@@ -709,7 +709,7 @@ namespace BattleSystemECS.Core
         // all damage to this enemy is suppressed for the rest of the frame (and subsequent frames
         // until counter reaches 0). Counted down in FrameScheduler.WavePhase header so it is
         // frame-rate independent. Default 0 = no I-frames.
-        public int[] EnemyInvulnFramesLeft = new int[MAX_ENTITIES];
+
         // EnemyInvulnOnHitFrames: per-enemy configuration — how many I-frames to set when this
         // enemy is hit. 0 (default) means I-frames disabled for normal enemies; Boss/Elite
         // monsters typically set 3-10 (= 0.3-1.0s @ 10Hz tick rate) to throttle high-frequency
@@ -1178,6 +1178,26 @@ namespace BattleSystemECS.Core
 
         public int AddEnemy(float startX, float startY, float moveSpeed, float health, float maxHealth, float damage, int goldReward, int waveNumber, string fullName = null, float armor = 0f, float shield = 0f, float magicResist = 0f, float fireResist = 0f, float iceResist = 0f, float lightningResist = 0f, float holyResist = 0f)
         {
+            string baseTypeName = fullName;
+            bool isElite = false;
+            if (fullName != null)
+            {
+                isElite = fullName.StartsWith("[ELITE]");
+                bool isBoss = fullName.StartsWith("[BOSS]");
+                int start = isElite || isBoss ? fullName.IndexOf(' ') + 1 : 0;
+                int split = fullName.IndexOf('L', start);
+                int length = split > start ? split - start : fullName.Length - start;
+                if (start != 0 || length != fullName.Length) baseTypeName = fullName.Substring(start, length);
+            }
+            return AddEnemyWithType(startX, startY, moveSpeed, health, maxHealth, damage, goldReward, waveNumber,
+                baseTypeName, isElite, armor, shield, magicResist, fireResist, iceResist, lightningResist, holyResist);
+        }
+
+        public int AddEnemyWithType(float startX, float startY, float moveSpeed, float health, float maxHealth,
+            float damage, int goldReward, int waveNumber, string baseTypeName, bool isElite = false, float armor = 0f,
+            float shield = 0f, float magicResist = 0f, float fireResist = 0f, float iceResist = 0f,
+            float lightningResist = 0f, float holyResist = 0f)
+        {
             int entityId = CreateEntity();
 
             if (!IsValidEntity(entityId)) 
@@ -1257,7 +1277,7 @@ namespace BattleSystemECS.Core
             // The cycle starts in the "vulnerable" gap (not phased) so the first attack
             // window is the natural EnemyPhaserInterval seconds of gameplay before the
             // first phase triggers.
-            EnemyIsPhaser[entityId] = false;
+            SetPhaserPresence(entityId, false);
             EnemyPhaserInterval[entityId] = 0f;
             EnemyPhaserDurationLeft[entityId] = 0f;
             EnemyPhaserPhaseActive[entityId] = false;
@@ -1267,7 +1287,7 @@ namespace BattleSystemECS.Core
             // starts as a non-blinker (zero-overhead fast path). Callers that want the
             // periodic forward-blink behavior must invoke SetEnemyBlinker() right after
             // AddEnemy. The first blink fires after the first EnemyBlinkInterval seconds.
-            EnemyIsBlinker[entityId] = false;
+            SetBlinkerPresence(entityId, false);
             EnemyBlinkInterval[entityId] = 0f;
             EnemyBlinkTimer[entityId] = 0f;
             EnemyBlinkDistance[entityId] = 0f;
@@ -1351,7 +1371,7 @@ namespace BattleSystemECS.Core
             // remaining before this trap can trigger again on this enemy.
             // Stored sparsely to keep memory bounded for 10K enemies × MAX_ENTITIES.
             // Dictionary<int, int[]> reused from existing pattern (e.g. EnemyIsBeingPulled).
-            EnemyTrapCooldownTick = null; // lazily allocated by DeployableTrapSystem on first use
+            EnemyTrapCooldownTick?.Remove(entityId); // shared dictionary: do not clear other live enemies
             // Stat drain: default 0/0/0 = no drain ability. WaveSpawningSystem overrides
             // per archetype if the monster config specifies drain ratio/radius/rate.
             // DrainRatio = max fraction of tower damage that can be drained (0-1, e.g. 0.5 = 50% cap).
@@ -1363,7 +1383,7 @@ namespace BattleSystemECS.Core
             // Leap / Jump Attack: default 0/-1 = no leap ability. WaveSpawningSystem overrides
             // per archetype if the monster config Type indicates a leaper ("Leaper", "Troll").
             // All other leap fields default to 0f so the no-leaper hot path is branch-free.
-            EnemyLeaperArchetype[entityId] = 0;
+            if (EnemyLeaperArchetypeSlots[entityId] != 0) SetEnemyLeaperArchetype(entityId, 0);
             EnemyLeapDistance[entityId] = 0f;
             EnemyLeapCooldown[entityId] = -1f;
             EnemyLeapCooldownRef[entityId] = -1f;
@@ -1383,23 +1403,9 @@ namespace BattleSystemECS.Core
 
             // 缓存怪物类型名（如 "NormalL1W1E0" -> "Normal"），避免每帧解析
             // 同时检测 [ELITE]/[BOSS] 前缀来正确标记精英/首领
-            if (fullName != null)
-            {
-                bool isElite = fullName.StartsWith("[ELITE]");
-                bool isBoss = fullName.StartsWith("[BOSS]");
-                bool isFlying = false; // default: enemies are ground units
-                EnemyIsElite[entityId] = isElite;
-                EnemyIsFlying[entityId] = isFlying;
-                // 剥除 [BOSS]/[ELITE] 前缀，保留基础类型名
-                string nameToStore = fullName;
-                if (isElite || isBoss)
-                {
-                    int spaceIdx = fullName.IndexOf(' ');
-                    nameToStore = (spaceIdx > 0) ? fullName.Substring(spaceIdx + 1) : fullName;
-                }
-                int sepIdx = nameToStore.IndexOf('L');
-                EnemyTypeName[entityId] = (sepIdx > 0) ? nameToStore.Substring(0, sepIdx) : nameToStore;
-            }
+            EnemyTypeName[entityId] = baseTypeName;
+            EnemyIsElite[entityId] = isElite;
+            EnemyIsFlying[entityId] = false;
 
             // Mana Burn: default 0 (no mana burn ability)
             EnemyManaBurnAmount[entityId] = 0f;
@@ -1771,7 +1777,7 @@ namespace BattleSystemECS.Core
         public void SetEnemyPhaser(int enemyId, float interval, float phaseDuration)
         {
             if (!IsValidEntity(enemyId)) return;
-            EnemyIsPhaser[enemyId] = true;
+            SetPhaserPresence(enemyId, true);
             EnemyPhaserInterval[enemyId] = System.Math.Clamp(interval, 0.1f, 30.0f);
             EnemyPhaserPhaseDuration[enemyId] = System.Math.Clamp(phaseDuration, 0.1f, 10.0f);
             // Start the cycle in the "vulnerable" gap: phase inactive, cycle timer at 0.
@@ -1801,7 +1807,7 @@ namespace BattleSystemECS.Core
         public void SetEnemyBlinker(int enemyId, float interval, float distance)
         {
             if (!IsValidEntity(enemyId)) return;
-            EnemyIsBlinker[enemyId] = true;
+            SetBlinkerPresence(enemyId, true);
             EnemyBlinkInterval[enemyId] = System.Math.Clamp(interval, 0.5f, 30.0f);
             EnemyBlinkDistance[enemyId] = System.Math.Clamp(distance, 0.5f, 5.0f);
             // Start the cycle in the "between blinks" gap: timer at 0, no i-frames. The first
@@ -2501,7 +2507,7 @@ namespace BattleSystemECS.Core
         /// </summary>
         public bool IsWithinAnyPathModifier(float x, float y)
         {
-            for (int i = 0; i < MAX_ENTITIES; i++)
+            foreach (int i in _activePathModifierIds)
             {
                 if (!PathModifierActive[i]) continue;
                 float dx = PathModifierX[i] - x;
@@ -2520,7 +2526,7 @@ namespace BattleSystemECS.Core
         /// </summary>
         public int GetPathModifierTargetPathId(float x, float y)
         {
-            for (int i = 0; i < MAX_ENTITIES; i++)
+            foreach (int i in _activePathModifierIds)
             {
                 if (!PathModifierActive[i]) continue;
                 float dx = PathModifierX[i] - x;
@@ -2538,7 +2544,7 @@ namespace BattleSystemECS.Core
         /// </summary>
         public int GetPathModifierIdAt(float x, float y)
         {
-            for (int i = 0; i < MAX_ENTITIES; i++)
+            foreach (int i in _activePathModifierIds)
             {
                 if (!PathModifierActive[i]) continue;
                 float dx = PathModifierX[i] - x;

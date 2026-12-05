@@ -734,10 +734,8 @@ namespace BattleSystemECS.Systems
                         }
                     }
 
-                    string enemyName = $"{monsterType}L{currentLevel}W{currentWave}T{_multiTypeIndex}E{_multiSpawnedForType}";
-                    if (isBossWave) enemyName = "[BOSS] " + enemyName;
-                    else if (isEliteWave) enemyName = "[ELITE] " + enemyName;
-                    int enemyId = store.AddEnemy(
+                    string prefix = isBossWave ? "[BOSS] " : isEliteWave ? "[ELITE] " : "";
+                    int enemyId = store.AddEnemyWithType(
                         startX, startY,
                         scaledSpeed,
                         scaledHealth,
@@ -745,7 +743,8 @@ namespace BattleSystemECS.Systems
                         scaledDamage,
                         monsterConfig.GoldReward,
                         currentWave,
-                        enemyName,
+                        monsterType,
+                        isEliteWave && !isBossWave,
                         scaledArmor,
                         monsterConfig.Shield,
                         scaledMagicResist
@@ -757,7 +756,7 @@ namespace BattleSystemECS.Systems
                     }
                     store.SetEnemyAttackInterval(enemyId, monsterConfig.AttackInterval);
                     _eventBus.OnEntityCreated(enemyId, startX, startY, "Enemy");
-                    store.SetEntityName(enemyId, enemyName);
+                    store.SetWaveEnemyName(enemyId, prefix, monsterType, currentLevel, currentWave, _multiTypeIndex, _multiSpawnedForType);
                     store.SetDamageImmunityMask(enemyId, monsterConfig.ComputeDamageImmunityMask());
                     // Elemental Resistance (Round 117): apply per-element fractional reduction.
                     store.SetElementalResist(enemyId, monsterConfig.FireResist, monsterConfig.IceResist, monsterConfig.LightningResist, monsterConfig.HolyResist);
@@ -881,7 +880,7 @@ namespace BattleSystemECS.Systems
                     if (leaperType == "Leaper")
                     {
                         // Leaping Spider: short 4-cell jump, fast 0.6s flight, modest AoE
-                        store.EnemyLeaperArchetype[enemyId] = 1;
+                        store.SetEnemyLeaperArchetype(enemyId, 1);
                         store.EnemyLeapDistance[enemyId] = 4f;
                         store.EnemyLeapCooldown[enemyId] = 0f; // ready immediately
                         store.EnemyLeapCooldownRef[enemyId] = 6f; // 6-frame cooldown between leaps
@@ -893,7 +892,7 @@ namespace BattleSystemECS.Systems
                     else if (leaperType == "Troll")
                     {
                         // Mountain Troll: long 8-cell jump, slow 1.5s flight, big AoE + stun
-                        store.EnemyLeaperArchetype[enemyId] = 2;
+                        store.SetEnemyLeaperArchetype(enemyId, 2);
                         store.EnemyLeapDistance[enemyId] = 8f;
                         store.EnemyLeapCooldown[enemyId] = 0f; // ready immediately
                         store.EnemyLeapCooldownRef[enemyId] = 12f; // 12-frame cooldown

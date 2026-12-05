@@ -551,13 +551,14 @@ namespace BattleSystemECS.Core
         /// </summary>
         private void DecrementInvulnFramesLeft()
         {
+            if (!store.MayHaveInvulnerabilityEnemies) return;
             var activeEnemies = store.ActiveEnemyIds;
             for (int i = 0; i < activeEnemies.Count; i++)
             {
                 int eid = activeEnemies[i];
-                if (store.EnemyInvulnFramesLeft[eid] > 0)
+                if (store.EnemyInvulnFramesLeftSlots[eid] > 0)
                 {
-                    store.EnemyInvulnFramesLeft[eid]--;
+                    store.SetEnemyInvulnerabilityFrames(eid, store.EnemyInvulnFramesLeftSlots[eid] - 1);
                 }
             }
         }
@@ -577,12 +578,13 @@ namespace BattleSystemECS.Core
         /// </summary>
         private void TickPhaserCycle(float deltaTime)
         {
+            if (!store.MayHavePhaserEnemies) return;
             if (deltaTime <= 0f) return;
             var activeEnemies = store.ActiveEnemyIds;
             for (int i = 0; i < activeEnemies.Count; i++)
             {
                 int eid = activeEnemies[i];
-                if (!store.EnemyIsPhaser[eid]) continue;
+                if (!store.EnemyIsPhaserSlots[eid]) continue;
                 if (store.EnemyPhaserPhaseActive[eid])
                 {
                     float dur = store.EnemyPhaserDurationLeft[eid] - deltaTime;
@@ -636,6 +638,7 @@ namespace BattleSystemECS.Core
         /// </summary>
         private void TickBlinkerCycle(float deltaTime)
         {
+            if (!store.MayHaveBlinkerEnemies) return;
             if (deltaTime <= 0f) return;
             var activeEnemies = store.ActiveEnemyIds;
             // Constant for the post-blink i-frame window: 0.2s = 12 frames at 60Hz. Short
@@ -645,7 +648,7 @@ namespace BattleSystemECS.Core
             for (int i = 0; i < activeEnemies.Count; i++)
             {
                 int eid = activeEnemies[i];
-                if (!store.EnemyIsBlinker[eid]) continue;
+                if (!store.EnemyIsBlinkerSlots[eid]) continue;
 
                 // Step 1: Decrement i-frames first (so the i-frame window shrinks
                 // symmetrically with the cooldown, not the other way around).
@@ -708,6 +711,7 @@ namespace BattleSystemECS.Core
         /// </summary>
         private void EmitPositionEvents()
         {
+            if (!_eventBus.NeedsPositionEvents) return;
             var activeEnemies = store.ActiveEnemyIds;
             _positionChanges.Clear();
             for (int i = 0; i < activeEnemies.Count; i++)

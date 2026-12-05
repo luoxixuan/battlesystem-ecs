@@ -927,6 +927,7 @@ namespace BattleSystemECS.Core
             lock (entityNamesLock)
             {
                 entityNames.Remove(entityId);
+                _deferredWaveNames.Remove(entityId);
             }
 
             // ── Phase 3: archetype-specific cleanup ────────────────────────────────
@@ -1008,7 +1009,7 @@ namespace BattleSystemECS.Core
                 // state — a freshly-spawned enemy must start in the vulnerable gap, never
                 // inherit an active phase window or advanced cycle timer from the prior
                 // slot occupant)
-                EnemyIsPhaser[entityId] = false;
+                SetPhaserPresence(entityId, false);
                 EnemyPhaserInterval[entityId] = 0f;
                 EnemyPhaserDurationLeft[entityId] = 0f;
                 EnemyPhaserPhaseActive[entityId] = false;
@@ -1018,7 +1019,7 @@ namespace BattleSystemECS.Core
                 // state — a freshly-spawned enemy must start in the between-blinks gap,
                 // never inherit an advanced timer or post-blink i-frames from the prior
                 // slot occupant)
-                EnemyIsBlinker[entityId] = false;
+                SetBlinkerPresence(entityId, false);
                 EnemyBlinkInterval[entityId] = 0f;
                 EnemyBlinkTimer[entityId] = 0f;
                 EnemyBlinkDistance[entityId] = 0f;
@@ -1060,7 +1061,7 @@ namespace BattleSystemECS.Core
                 EnemyPathSegmentStartIndex[entityId] = 0;
                 // Teleport / portal fields
                 // Leap / Jump Attack fields (0/-1 = no leap ability, zero-overhead default)
-                EnemyLeaperArchetype[entityId] = 0;
+                if (EnemyLeaperArchetypeSlots[entityId] != 0) SetEnemyLeaperArchetype(entityId, 0);
                 EnemyLeapDistance[entityId] = 0f;
                 EnemyLeapCooldown[entityId] = -1f;
                 EnemyLeapCooldownRef[entityId] = -1f;
@@ -1085,7 +1086,7 @@ namespace BattleSystemECS.Core
                 EnemyLightningResist[entityId] = 0f;
                 EnemyIsUnstoppable[entityId] = false;
                 // I-frames (Round 118): reset remaining invuln frames and per-monster config
-                EnemyInvulnFramesLeft[entityId] = 0;
+                if (EnemyInvulnFramesLeftSlots[entityId] != 0) SetEnemyInvulnerabilityFrames(entityId, 0);
                 EnemyInvulnOnHitFrames[entityId] = 0;
                 // Curse debuff fields (applied by curse towers)
                 EnemyCurseDmgReduction[entityId] = 0f;
@@ -1482,6 +1483,33 @@ namespace BattleSystemECS.Core
         public bool HasEntityCapacity => nextEntityId < MAX_ENTITIES || !freeEntityIds.IsEmpty;
         public int AvailableEntityCapacity => Math.Max(0, MAX_ENTITIES - Volatile.Read(ref nextEntityId)) + freeEntityIds.Count;
 
+        private readonly struct DeferredWaveName
+        {
+            private readonly string _prefix, _type;
+            private readonly int _level, _wave, _typeIndex, _sequence;
+            public DeferredWaveName(string prefix, string type, int level, int wave, int typeIndex, int sequence)
+            {
+                _prefix = prefix; _type = type; _level = level; _wave = wave; _typeIndex = typeIndex; _sequence = sequence;
+            }
+            public string Format() => _typeIndex >= 0
+                ? $"{_prefix}{_type}L{_level}W{_wave}T{_typeIndex}E{_sequence}"
+                : _sequence >= 0 ? $"{_prefix}{_type}L{_level}W{_wave}#{_sequence}"
+                : $"{_prefix}{_type}L{_level}W{_wave}";
+        }
+
+        private readonly Dictionary<int, DeferredWaveName> _deferredWaveNames = new Dictionary<int, DeferredWaveName>();
+
+        internal void SetWaveEnemyName(int id, string prefix, string type, int level, int wave,
+            int typeIndex = -1, int sequence = -1)
+        {
+            lock (entityNamesLock)
+            {
+                entityNames.Remove(id);
+                _deferredWaveNames[id] = new DeferredWaveName(prefix, type, level, wave, typeIndex, sequence);
+                if (IsValidEntity(id)) Interlocked.Increment(ref _entityNameVersions[id]);
+            }
+        }
+
         public string GetEntityName(int entityId)
         {
             return GetName(entityId);
@@ -1497,6 +1525,13 @@ namespace BattleSystemECS.Core
                 {
                     return name;
                 }
+                if (_deferredWaveNames.TryGetValue(entityId, out var pending))
+                {
+                    string displayName = pending.Format();
+                    entityNames[entityId] = displayName;
+                    _deferredWaveNames.Remove(entityId);
+                    return displayName;
+                }
             }
             return $"Entity_{entityId}";
         }
@@ -1506,6 +1541,7 @@ namespace BattleSystemECS.Core
             // H-1 fix: lock around dictionary write (thread-safe)
             lock (entityNamesLock)
             {
+                _deferredWaveNames.Remove(entityId);
                 entityNames[entityId] = name;
                 if (IsValidEntity(entityId))
                     Interlocked.Increment(ref _entityNameVersions[entityId]);
@@ -1705,7 +1741,7 @@ namespace BattleSystemECS.Core
             EnemyIsLifeLinker = null!; EnemyLifeLinkDefId = null!; EnemyLinkedEnemyId = null!;
             EnemyLifeLinkRatio = null!; EnemyLifeLinkCooldownLeft = null!; EnemyIsLinked = null!;
             EnemyPathId = null!; EnemyPathNodeIndex = null!;
-            EnemyLeaperArchetype = null!; EnemyLeapDistance = null!;
+            EnemyLeaperArchetypeSlots = null!; EnemyLeapDistance = null!;
             EnemyLeapCooldown = default; EnemyLeapCooldownRef = null!;
             EnemyLeapDuration = null!; EnemyLeapStartX = null!; EnemyLeapStartY = null!;
             EnemyLeapTargetX = null!; EnemyLeapTargetY = null!; EnemyLeapElapsed = null!;

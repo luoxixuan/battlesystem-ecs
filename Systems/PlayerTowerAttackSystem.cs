@@ -278,7 +278,7 @@ public void SetWaveNumber(int waveNumber)
                 // N-Hit Shield check: if enemy has hit shield layers, consume 1 layer and block damage
                 if (_hitShieldSystem != null && _hitShieldSystem.ConsumeHitShield(enemyId)) continue;
                 // I-frames check (Round 118): skip damage while EnemyInvulnFramesLeft > 0
-                if (store.EnemyInvulnFramesLeft[enemyId] > 0) continue;
+                if (store.EnemyInvulnFramesLeftSlots[enemyId] > 0) continue;
                 // Round 182 Direction 6 — Blinker i-frames: a Blinker enemy that just
                 // blinked forward (within the last 0.2s) is briefly invulnerable. Skip
                 // damage while EnemyBlinkIFramesLeft > 0 (read-only check; the timer is
@@ -290,7 +290,7 @@ public void SetWaveNumber(int waveNumber)
                 int playerInvulnConfig = store.EnemyInvulnOnHitFrames[enemyId];
                 if (playerInvulnConfig > 0)
                 {
-                    store.EnemyInvulnFramesLeft[enemyId] = playerInvulnConfig;
+                    store.SetEnemyInvulnerabilityFrames(enemyId, playerInvulnConfig);
                 }
                 float prevHealth = store.EnemyHealth[enemyId];
 

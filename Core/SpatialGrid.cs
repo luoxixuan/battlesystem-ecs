@@ -85,9 +85,6 @@ namespace BattleSystemECS.Core
             for (int i = 0; i < _prevActiveCellCount; i++)
             {
                 int idx = _prevActiveCells[i];
-                int baseOff = idx * CellCapacity;
-                for (int j = 0; j < _cellCounts[idx]; j++)
-                    _gridData[baseOff + j] = 0;
                 _cellCounts[idx] = 0;
             }
             _currActiveCellCount = 0;
@@ -149,9 +146,6 @@ namespace BattleSystemECS.Core
             for (int i = 0; i < _prevActiveCellCount; i++)
             {
                 int idx = _prevActiveCells[i];
-                int baseOff = idx * CellCapacity;
-                for (int j = 0; j < _cellCounts[idx]; j++)
-                    _gridData[baseOff + j] = 0;
                 _cellCounts[idx] = 0;
             }
 

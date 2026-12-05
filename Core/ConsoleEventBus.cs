@@ -9,6 +9,7 @@ namespace BattleSystemECS.Core
     /// </summary>
     public sealed class ConsoleEventBus : IBattleEventBus
     {
+        public bool NeedsPositionEvents => false;
         public void OnEntityCreated(int entityId, float x, float y, string entityType) { }
         public void OnTowerCreated(int entityId, float x, float y, TowerType towerType) { }
         public void OnEntityDestroyed(int entityId) { }

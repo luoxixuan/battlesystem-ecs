@@ -9,6 +9,9 @@ namespace BattleSystemECS.Core
     /// </summary>
     public interface IBattleEventBus
     {
+        // Custom buses keep receiving position events unless they opt out.
+        bool NeedsPositionEvents => true;
+
         // ── 实体生命周期 ──
         void OnEntityCreated(int entityId, float x, float y, string entityType);
         void OnTowerCreated(int entityId, float x, float y, TowerType towerType);
@@ -38,6 +41,7 @@ namespace BattleSystemECS.Core
     public sealed class NullEventBus : IBattleEventBus
     {
         public static readonly NullEventBus Instance = new NullEventBus();
+        public bool NeedsPositionEvents => false;
 
         public void OnEntityCreated(int entityId, float x, float y, string entityType) { }
         public void OnTowerCreated(int entityId, float x, float y, TowerType towerType) { }

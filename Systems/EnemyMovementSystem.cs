@@ -52,6 +52,7 @@ namespace BattleSystemECS.Systems
 
         public EnemyMovementSystem(Core.ComponentStore store, int playerId, int mapWidth = 10, Config.GameConfig gameConfig = null)
         {
+            _moveSlotAction = MoveParallelSlot;
             this.store = store;
             this.playerId = playerId;
             this.mapWidthMinusOne = mapWidth - 1f;
@@ -129,11 +130,12 @@ namespace BattleSystemECS.Systems
         // is a single null-check and skipped entirely (zero overhead on the common case).
         private global::BattleSystemECS.Content.Contracts.IBossTrailCollector _bossTrailSystem;
 
-        private void RunMoveSlotParallel(System.Collections.Generic.List<int> activeEnemyIds, int count)
-        {
-            Parallel.For(0, count, ParallelOptionsCache.HotPath,
-                i => MoveSlot(activeEnemyIds, i));
-        }
+        private readonly Action<int> _moveSlotAction;
+
+        private void MoveParallelSlot(int i) => MoveSlot(_activeEnemyList, i);
+
+        private void RunMoveSlotParallel(int count) =>
+            Parallel.For(0, count, ParallelOptionsCache.HotPath, _moveSlotAction);
 
         private void MoveSlot(System.Collections.Generic.List<int> activeEnemyIds, int i)
         {
@@ -611,7 +613,7 @@ switch (actionEnum)
             // Mid-leap is interruptible by stun (handled by the early-return above) — when
             // an enemy is stunned mid-leap, the parabola resumes the next non-stun frame,
             // preserving cast-time CC behavior.
-            int leaperArch = store.EnemyLeaperArchetype[enemyId];
+            int leaperArch = store.EnemyLeaperArchetypeSlots[enemyId];
             if (leaperArch > 0)
             {
                 float leapElapsed = store.EnemyLeapElapsed[enemyId];
@@ -769,7 +771,7 @@ switch (actionEnum)
             }
             else
             {
-                RunMoveSlotParallel(activeEnemyIds, count);
+                RunMoveSlotParallel(count);
             }
 
             // ── Serial pass: tile-stacking penalty ──
@@ -1137,6 +1139,7 @@ switch (actionEnum)
         /// </summary>
         private void ResolveLeapLanding()
         {
+            if (!store.MayHaveLeaperEnemies) return;
             if (_activeEnemyList == null) return;
             int count = _activeEnemyList.Count;
             if (count == 0) return;
@@ -1150,7 +1153,7 @@ switch (actionEnum)
                 int leaperId = _activeEnemyList[i];
                 if (!store.EnemyActive[leaperId]) continue;
                 // Skip non-leapers (zero-overhead short-circuit on the common case).
-                if (store.EnemyLeaperArchetype[leaperId] == 0) continue;
+                if (store.EnemyLeaperArchetypeSlots[leaperId] == 0) continue;
                 float elapsed = store.EnemyLeapElapsed[leaperId];
                 if (elapsed <= 0f) continue;
                 // We declared the leap complete when elapsed >= duration in the parallel pass.
