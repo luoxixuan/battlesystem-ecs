@@ -4,7 +4,7 @@ using System.Buffers;
 
 namespace BattleSystemECS.Core.GAS
 {
-    /// <summary>Owner-thread event queue. Parallel collectors must publish after their serial barrier.</summary>
+    /// <summary>Owner-thread event queue. Publication and consumption follow the gameplay boundaries.</summary>
     public sealed class GameplayEventQueue
     {
         internal interface IBufferPool
@@ -247,6 +247,17 @@ namespace BattleSystemECS.Core.GAS
             _publishedCount++;
             if (DigestEnabled) AddToDigest(value);
         }
+        // Admission was preflighted for the whole run, including outstanding
+        // critical reservations. Between check and append no user code can run.
+        internal void AppendPreflightedCritical(in GameplayEvent fact)
+        {
+            AssertOwnerThread();
+            Debug.Assert(_beforeBatchPublish == null && _buffer.CanAdd(1 + _reservedCriticalSlots, true));
+            _buffer.AppendPreflighted(in fact);
+            _publishedCount++;
+            if (_digestEnabled) AddToDigest(fact);
+        }
+
         public bool TryPublish(GameplayEvent value, bool critical = false)
         {
             AssertOwnerThread();

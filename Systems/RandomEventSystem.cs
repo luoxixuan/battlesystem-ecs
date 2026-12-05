@@ -242,13 +242,14 @@ namespace BattleSystemECS.Systems
                     {
                         float healAmount = param;
                         var enemyIds = store.ActiveEnemyIds;
-                        int count = enemyIds.Count;
-                        for (int i = 0; i < count; i++)
+                        if (!store.ResourceResolver.TryEnqueueHealWave(enemyIds, healAmount))
                         {
-                            int eid = enemyIds[i];
-                            if (eid >= 0)
+                            int count = enemyIds.Count;
+                            for (int i = 0; i < count; i++)
                             {
-                                store.ApplyEnemyResourceAuthority(eid, eid, new Core.GAS.AttributeKey(3), healAmount);
+                                int eid = enemyIds[i];
+                                if (eid >= 0)
+                                    store.ApplyEnemyResourceAuthority(eid, eid, new Core.GAS.AttributeKey(3), healAmount);
                             }
                         }
                     }

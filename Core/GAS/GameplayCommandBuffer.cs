@@ -28,6 +28,15 @@ namespace BattleSystemECS.Core.GAS
             LastRejection = CommandRejection.None;
             return true;
         }
+        // The owner has already checked capacity for a contiguous batch. No callback may
+        // publish to this buffer between that check and these appends.
+        internal void AppendPreflighted(in T value)
+        {
+            System.Diagnostics.Debug.Assert(_count < Capacity);
+            _items[_count++] = value;
+            if (_count > PeakCount) PeakCount = _count;
+            LastRejection = CommandRejection.None;
+        }
         public bool CanAdd(int count, bool critical = false)
         {
             if (count < 0) return false;

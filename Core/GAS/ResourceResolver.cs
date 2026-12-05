@@ -57,8 +57,12 @@ namespace BattleSystemECS.Core.GAS
         public int EventPublicationFailures => _eventPublicationFailureCount;
         private bool _deferred;
         private bool _isCommitting;
-        private readonly List<ResourceRequest> _pending = new List<ResourceRequest>(256);
-        public int PendingRequestCount => _pending.Count;
+        private List<ResourceRequest> _pendingEarly = new List<ResourceRequest>(32);
+        private List<ResourceRequest> _pendingGameplay = new List<ResourceRequest>(512);
+        private readonly List<ResourceRequest> _pendingOther = new List<ResourceRequest>();
+        private List<ResourceRequest> _commitBatch = new List<ResourceRequest>(512);
+        private int _pendingCount;
+        public int PendingRequestCount => _pendingCount;
         public int PeakPendingRequestCount => _peakPendingRequestCount;
         public int RequestOverflowCount => _requestOverflowCount;
         public int UnconsumedRequestCount => _unconsumedRequestCount;
@@ -71,7 +75,7 @@ namespace BattleSystemECS.Core.GAS
         {
             if (requestCount < 0 || criticalEventCount < 0 || !Events.CanPublish(criticalEventCount, true)) return false;
             if (!_deferred) return true;
-            return _pending.Count <= MaxPendingRequests - requestCount;
+            return _pendingCount <= MaxPendingRequests - requestCount;
         }
 
         internal bool CanApplyPlayerDamage(PlayerDamageRequest request)
@@ -202,49 +206,215 @@ namespace BattleSystemECS.Core.GAS
                 _staleHandleRejectedCount += count;
             SetRejection(reason);
         }
-        internal void BeginFrame() { _store.AssertOwnerThread(); SetRejection(ResourceRejectionReason.None); _eventPublicationFailed = 0; if (_pending.Count != 0) { _unconsumedRequestCount += _pending.Count; RecordRejection(ResourceRejectionReason.UnconsumedRequests, _pending.Count); _pending.Clear(); } }
+        internal void BeginFrame()
+        {
+            _store.AssertOwnerThread();
+            SetRejection(ResourceRejectionReason.None);
+            _eventPublicationFailed = 0;
+            if (_pendingCount != 0)
+            {
+                _unconsumedRequestCount += _pendingCount;
+                RecordRejection(ResourceRejectionReason.UnconsumedRequests, _pendingCount);
+                ClearPending();
+            }
+        }
         internal void EnableDeferred(bool value) { _store.AssertOwnerThread(); _deferred = value; }
+
+        private void ClearPending()
+        {
+            _pendingEarly.Clear();
+            _pendingGameplay.Clear();
+            _pendingOther.Clear();
+            _pendingCount = 0;
+        }
+
         internal void RejectPendingEnemyDamage()
         {
             _store.AssertOwnerThread();
-            int write = 0;
-            for (int i = 0; i < _pending.Count; i++)
-            {
-                var request = _pending[i];
-                int target;
-                bool enemyDamage = request.Resource.Value == 3 && request.Delta < 0f && _store.TryResolve(request.Target, out target, out _) && _store.EnemyActive[target];
-                if (enemyDamage) { _unconsumedRequestCount++; RecordRejection(ResourceRejectionReason.UnsupportedOperation); }
-                else _pending[write++] = request;
-            }
-            if (write < _pending.Count) _pending.RemoveRange(write, _pending.Count - write);
+            RejectPendingEnemyDamage(_pendingEarly);
+            RejectPendingEnemyDamage(_pendingGameplay);
+            RejectPendingEnemyDamage(_pendingOther);
         }
+
+        private void RejectPendingEnemyDamage(List<ResourceRequest> pending)
+        {
+            int write = 0;
+            for (int i = 0; i < pending.Count; i++)
+            {
+                var request = pending[i];
+                bool enemyDamage = request.Resource.Value == 3 && request.Delta < 0f &&
+                    _store.TryResolve(request.Target, out int target, out _) && _store.EnemyActive[target];
+                if (enemyDamage)
+                {
+                    _pendingCount--;
+                    _unconsumedRequestCount++;
+                    RecordRejection(ResourceRejectionReason.UnsupportedOperation);
+                }
+                else pending[write++] = request;
+            }
+            if (write < pending.Count) pending.RemoveRange(write, pending.Count - write);
+        }
+
         internal void RejectAllPending()
         {
             _store.AssertOwnerThread();
-            int count = _pending.Count;
-            if (count == 0) return;
-            _unconsumedRequestCount += count;
-            RecordRejection(ResourceRejectionReason.UnsupportedOperation, count);
-            _pending.Clear();
+            if (_pendingCount == 0) return;
+            _unconsumedRequestCount += _pendingCount;
+            RecordRejection(ResourceRejectionReason.UnsupportedOperation, _pendingCount);
+            ClearPending();
         }
+
         internal void CommitBoundary(DamageCommitBoundary boundary)
         {
             _store.AssertOwnerThread();
             if (_isCommitting) return;
-            if (_pending.Count == 0) return;
-            int write = 0;
-            var batch = new List<ResourceRequest>();
-            for (int i = 0; i < _pending.Count; i++)
+            if (boundary == DamageCommitBoundary.EarlyResolve)
             {
-                if (_pending[i].CommitBoundary == boundary) batch.Add(_pending[i]);
-                else _pending[write++] = _pending[i];
+                if (_pendingEarly.Count == 0) return;
+                SwapCommitBatch(ref _pendingEarly);
             }
-            if (write < _pending.Count) _pending.RemoveRange(write, _pending.Count - write);
-            batch.Sort((left, right) => { int c = left.Sequence.CompareTo(right.Sequence); return c != 0 ? c : left.Target.Index.CompareTo(right.Target.Index); });
+            else if (boundary == DamageCommitBoundary.GameplayResolve)
+            {
+                if (_pendingGameplay.Count == 0) return;
+                SwapCommitBatch(ref _pendingGameplay);
+            }
+            else
+            {
+                // Preserve behavior for callers that pass a nonstandard enum value:
+                // these requests do not drain at either normal graph boundary.
+                int write = 0;
+                for (int i = 0; i < _pendingOther.Count; i++)
+                {
+                    var request = _pendingOther[i];
+                    if (request.CommitBoundary == boundary) _commitBatch.Add(request);
+                    else _pendingOther[write++] = request;
+                }
+                if (_commitBatch.Count == 0) return;
+                _pendingOther.RemoveRange(write, _pendingOther.Count - write);
+            }
+
+            List<ResourceRequest> batch = _commitBatch;
+            _pendingCount -= batch.Count;
             _isCommitting = true;
-            try { for (int i = 0; i < batch.Count; i++) TryApply(batch[i], allowDeferred: false); }
-            finally { _isCommitting = false; }
+            try
+            {
+                // Only a strictly increasing sequence may skip the legacy sort.
+                // Equal sequences must retain the same comparer and List.Sort behavior.
+                for (int i = 1; i < batch.Count; i++)
+                {
+                    if (batch[i-1].Sequence < batch[i].Sequence) continue;
+                    batch.Sort(ComparePendingRequests);
+                    break;
+                }
+                for (int i = 0; i < batch.Count;)
+                {
+                    if (BeforeStateCommit != null || Events.BeforeBatchPublish != null ||
+                        !IsFastSelfHealRequest(batch[i]))
+                    {
+                        TryApply(batch[i++], allowDeferred: false);
+                        continue;
+                    }
+                    int end = i + 1;
+                    while (end < batch.Count && IsFastSelfHealRequest(batch[end])) end++;
+                    if (end - i < 2 || !Events.CanPublish(end - i, true))
+                    {
+                        // The old path admits a prefix exactly up to capacity; never
+                        // reject a whole batch merely because all its facts won't fit.
+                        while (i < end) TryApply(batch[i++], allowDeferred: false);
+                        continue;
+                    }
+                    while (i < end && TryCommitFastSelfHeal(batch[i])) i++;
+                    // An abnormal/stale request can change the number of facts.
+                    // Process this run's remaining tail generically, without rescanning it.
+                    while (i < end) TryApply(batch[i++], allowDeferred: false);
+                }
+            }
+            finally
+            {
+                batch.Clear();
+                _isCommitting = false;
+            }
         }
+
+        private void SwapCommitBatch(ref List<ResourceRequest> bucket)
+        {
+            List<ResourceRequest> previous = _commitBatch;
+            _commitBatch = bucket;
+            bucket = previous;
+        }
+
+        private static int ComparePendingRequests(ResourceRequest left, ResourceRequest right)
+        {
+            int c = left.Sequence.CompareTo(right.Sequence);
+            return c != 0 ? c : left.Target.Index.CompareTo(right.Target.Index);
+        }
+
+        private bool QueueValidatedRequest(in ResourceRequest request)
+        {
+            if (_pendingCount >= MaxPendingRequests)
+            {
+                _requestOverflowCount++;
+                RecordRejection(ResourceRejectionReason.RequestQueueOverflow);
+                return false;
+            }
+            if (request.CommitBoundary == DamageCommitBoundary.GameplayResolve) _pendingGameplay.Add(request);
+            else if (request.CommitBoundary == DamageCommitBoundary.EarlyResolve) _pendingEarly.Add(request);
+            else _pendingOther.Add(request);
+            _pendingCount++;
+            if (_pendingCount > _peakPendingRequestCount) _peakPendingRequestCount = _pendingCount;
+            return true;
+        }
+
+        // The wave traversal and generated sequences are identical to repeated
+        // ApplyEnemyResourceAuthority calls. Guard the fast shape, not game content.
+        internal bool TryEnqueueHealWave(IReadOnlyList<int> activeIds, float amount)
+        {
+            _store.AssertOwnerThread();
+            if (!_deferred || !Finite(amount) || amount <= 0f) return false;
+
+            int count = activeIds.Count;
+            for (int i = 0; i < count; i++)
+            {
+                int id = activeIds[i];
+                if (id < 0) continue;
+                EntityHandle handle = _store.GetEntityHandle(id);
+                if (!handle.IsValid) continue;
+                var request = new ResourceRequest(handle, handle, new AttributeKey(3), amount,
+                    _store.AllocateGameplaySequence(id), ownerPlayerId: 0);
+                if (_store.TryResolve(handle, out int target, out _) &&
+                    _store.EnemyActive[target] && _store.EnemyHealth[target] > 0f)
+                {
+                    QueueValidatedRequest(request);
+                }
+                else TryApply(request, allowDeferred: true);
+            }
+            return true;
+        }
+
+        private static bool IsFastSelfHealRequest(in ResourceRequest request) =>
+            request.CommitBoundary == DamageCommitBoundary.GameplayResolve &&
+            request.Resource.Value == 3 && request.Operation == ResourceOperation.Add &&
+            request.Delta > 0f && Finite(request.Delta) &&
+            request.Source.Equals(request.Target) &&
+            (uint)request.OwnerPlayerId < ComponentStore.MAX_PLAYERS;
+
+        private bool TryCommitFastSelfHeal(in ResourceRequest request)
+        {
+            if (!_store.TryResolve(request.Target, out int target, out _) || !_store.EnemyActive[target])
+                return false;
+            float oldHp = _store.EnemyHealth[target];
+            float maxHp = _store.EnemyMaxHealth[target];
+            if (oldHp <= 0f || maxHp <= 0f || !Finite(oldHp) || !Finite(maxHp))
+                return false;
+
+            _store.EnemyHealth[target] = Clamp(oldHp + request.Delta, maxHp);
+            // Authority publishes HealApplied even when health was already full.
+            Events.AppendPreflightedCritical(new GameplayEvent(GameplayEventType.HealApplied,
+                request.Source, request.Target, default(EffectHandle), default(EffectId), request.Sequence,
+                provenanceId: request.ProvenanceId, ownerPlayerId: request.OwnerPlayerId));
+            return true;
+        }
+
         public ResourceApplyResult TryApply(ResourceRequest request) => TryApply(request, allowDeferred: true);
         /// <summary>Spend 与能力退款：跳过 deferred pending，当场改资源列并发布事实。</summary>
         internal ResourceApplyResult TryApplyImmediate(ResourceRequest request) => TryApply(request, allowDeferred: false);
@@ -280,10 +450,8 @@ namespace BattleSystemECS.Core.GAS
             {
                 ResourceApplyResult deferredValidation = ValidateLiveResourceRequest(request, kind, out _, out _, out _);
                 if (!deferredValidation.Accepted) return deferredValidation;
-                if (_pending.Count >= MaxPendingRequests) { _requestOverflowCount++; return Reject(new ResourceApplyResult(false, 0f, ResourceRejectionReason.RequestQueueOverflow)); }
-                _pending.Add(request);
-                if (_pending.Count > _peakPendingRequestCount)
-                    _peakPendingRequestCount = _pending.Count;
+                if (!QueueValidatedRequest(request))
+                    return new ResourceApplyResult(false, 0f, ResourceRejectionReason.RequestQueueOverflow);
                 return new ResourceApplyResult(true, 0f, ResourceRejectionReason.None, deferred: true);
             }
             int targetId;
