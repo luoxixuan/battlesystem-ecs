@@ -303,8 +303,8 @@ namespace BattleSystemECS.Core
         // replacement its occupancy cannot be inferred from our count.
         public bool[] CorpseActive
         {
-            get { System.Threading.Volatile.Write(ref _corpseSlotsEscaped, true); return _corpseActiveSlots; }
-            set { System.Threading.Volatile.Write(ref _corpseSlotsEscaped, true); _corpseActiveSlots = value; }
+            get { AssertOwnerThread(); _corpseSlotsEscaped = true; return _corpseActiveSlots; }
+            set { AssertOwnerThread(); _corpseSlotsEscaped = true; _corpseActiveSlots = value; }
         }
 
         internal bool IsCorpseSlotActive(int corpseId) => _corpseActiveSlots[corpseId];
@@ -397,7 +397,6 @@ namespace BattleSystemECS.Core
         public int AddHazardZone(float x, float y, float radius, int hazardType, float duration, float damagePerSec = 0f, int ownerTowerId = -1)
         {
             int zoneId = -1;
-            lock (activeIdsLock)
             {
                 // Find a free slot
                 for (int i = 0; i < MAX_HAZARD_ZONES; i++)
@@ -461,7 +460,6 @@ namespace BattleSystemECS.Core
                                    int ownerPlayerId = -1, string id = "")
         {
             int zoneId = -1;
-            lock (activeIdsLock)
             {
                 for (int i = 0; i < MAX_TERRAIN_ZONES; i++)
                 {
@@ -619,7 +617,6 @@ namespace BattleSystemECS.Core
         public int AddMagnetizeZone(float x, float y, float radius, float duration, float pullStrength, int zoneType = 0)
         {
             int zoneId = -1;
-            lock (activeIdsLock)
             {
                 for (int i = 0; i < MAX_MAGNETIZE_ZONES; i++)
                 {
@@ -673,7 +670,8 @@ namespace BattleSystemECS.Core
         /// </summary>
         public int NecromancerQueueCorpse(int enemyId, float x, float y, string monsterType, float hpPercent, float simTime)
         {
-            bool trackOccupancy = !System.Threading.Volatile.Read(ref _corpseSlotsEscaped);
+            AssertOwnerThread();
+            bool trackOccupancy = !_corpseSlotsEscaped;
             if (EnableCorpseFullEarlyOut && trackOccupancy && _trackedCorpseCount == MAX_CORPSE_QUEUE)
                 return -1;
 
@@ -702,10 +700,11 @@ namespace BattleSystemECS.Core
         /// </summary>
         public void ExpireCorpse(int corpseId)
         {
+            AssertOwnerThread();
             if (corpseId < 0 || corpseId >= MAX_CORPSE_QUEUE) return;
             if (!_corpseActiveSlots[corpseId]) return;
             _corpseActiveSlots[corpseId] = false;
-            if (!System.Threading.Volatile.Read(ref _corpseSlotsEscaped)) _trackedCorpseCount--;
+            if (!_corpseSlotsEscaped) _trackedCorpseCount--;
             CorpseX[corpseId] = 0f;
             CorpseY[corpseId] = 0f;
             CorpseMonsterType[corpseId] = null;
@@ -1056,7 +1055,6 @@ namespace BattleSystemECS.Core
         public int AddPullSource(float x, float y, float radius, float strength, float duration, int ownerPlayer, int towerId = -1)
         {
             int sourceId = -1;
-            lock (activeIdsLock)
             {
                 for (int i = 0; i < MAX_PULL_SOURCES; i++)
                 {

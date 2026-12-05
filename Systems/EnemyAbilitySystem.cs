@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
 using BattleSystemECS.Core;
 using BattleSystemECS.Config;
 using BattleSystemECS.Components;
@@ -186,7 +185,7 @@ namespace BattleSystemECS.Systems
             // 串行预处理：缺槽敌人在池中分配能力（池分配非线程安全，必须在并行段之前完成）
             for (int i = 0; i < count; i++) EnsureAbilitySlot(activeEnemyIds[i]);
 
-            if (count < CooldownParallelMinEnemies)
+            if (count < CooldownBatchMinEnemies)
             {
                 for (int i = 0; i < count; i++) TickEnemyCooldown(activeEnemyIds[i], deltaTime, null);
                 return;
@@ -202,13 +201,16 @@ namespace BattleSystemECS.Systems
                 for (int b = _cooldownFallbacks.Length; b < batches; b++) grown[b] = new List<int>(4);
                 _cooldownFallbacks = grown;
             }
-            Parallel.For(0, batches, ParallelOptionsCache.HotPath, b =>
+            for (int serialIndex = 0; serialIndex < batches; serialIndex++)
+                TickCooldownBatch(serialIndex);
+
+            void TickCooldownBatch(int b)
             {
                 var fallback = _cooldownFallbacks[b];
                 fallback.Clear();
                 int end = Math.Min(count, (b + 1) * CooldownBatchSize);
                 for (int i = b * CooldownBatchSize; i < end; i++) TickEnemyCooldown(activeEnemyIds[i], deltaTime, fallback);
-            });
+            }
             for (int b = 0; b < batches; b++)
             {
                 var fallback = _cooldownFallbacks[b];
@@ -218,7 +220,7 @@ namespace BattleSystemECS.Systems
         }
 
         private const int CooldownBatchSize = 1024;
-        private const int CooldownParallelMinEnemies = 2048;
+        private const int CooldownBatchMinEnemies = 2048;
         private List<int>[] _cooldownFallbacks = Array.Empty<List<int>>();
 
         /// <summary>

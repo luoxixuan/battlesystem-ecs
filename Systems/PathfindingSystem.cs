@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
 using BattleSystemECS.Core;
 using BattleSystemECS.Config;
 
@@ -117,7 +116,10 @@ namespace BattleSystemECS.Systems
             var activeEnemyIds = _activeEnemyList;
             if (activeEnemyIds == null) return;
 
-            Parallel.For(0, activeEnemyIds.Count, ParallelOptionsCache.HotPath, i =>
+            for (int serialIndex = 0; serialIndex < activeEnemyIds.Count; serialIndex++)
+                UpdatePathfindingSlot(serialIndex);
+
+            void UpdatePathfindingSlot(int i)
             {
                 int enemyId = activeEnemyIds[i];
                 if (!store.EnemyActive[enemyId]) return;
@@ -157,7 +159,7 @@ namespace BattleSystemECS.Systems
                         store.EnemyPathNodeIndex[enemyId] = nextIdx;
                     }
                 }
-            });
+            }
         }
 
         /// <summary>

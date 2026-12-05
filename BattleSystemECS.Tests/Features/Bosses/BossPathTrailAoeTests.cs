@@ -92,7 +92,7 @@ namespace BattleSystemECS.Tests.Features.Bosses
         // ── ResolveTrailEvents slow to enemies ──────────────────────────
 
         [Fact]
-        public void ParallelTrailCollectionDrainsInStableActiveIndexOrderAcrossRounds()
+        public void TrailCollectionDrainsInStableActiveIndexOrderAcrossRounds()
         {
             // Bug 回归：ThreadLocal.Values 枚举顺序不得决定 Boss trail 的玩家伤害与减速提交。
             int playerId=Player(p=>{p.Health=10000f;p.X=0f;p.Y=0f;});
@@ -111,8 +111,7 @@ namespace BattleSystemECS.Tests.Features.Bosses
                 Store.EnemySlowDurationLeft[victim]=0f;
                 for(int i=0;i<count;i++)Store.EnemyBossTrailLastTriggerProgress[bosses[i]]=0f;
                 system.BeginCollect(count);
-                System.Threading.Tasks.Parallel.For(0,count,ParallelOptionsCache.HotPath,
-                    i=>system.TryQueueTrail(i,bosses[i],0.5f));
+                for(int i=0;i<count;i++) system.TryQueueTrail(i,bosses[i],0.5f);
                 system.ResolveTrailEvents();
                 Assert.Equal(10000f-count,Store.PlayerCurrentHealth[playerId]);
                 Assert.Equal(0.5f,Store.EnemySlowFactor[victim]);

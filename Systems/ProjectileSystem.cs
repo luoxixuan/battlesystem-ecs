@@ -53,9 +53,8 @@ namespace BattleSystemECS.Systems
         // Ping-pong damage queue (same pattern as TowerAttackSystem)
         private List<(EntityHandle target, float damage, int playerId)>[] _damageQueue =
             new List<(EntityHandle, float, int)>[2];
-        private readonly object _damageQueueLock = new object();
         private int _damageQueueIdx;
-        // Thorns reflect queue: drained after damage queue without holding _damageQueueLock,
+        // Thorns reflect queue: drained after the damage queue,
         // so GameplayCommitLock is never nested under the projectile lock.
         private List<(int playerId, float damage, int enemyId)>[] _thornsQueue =
             new List<(int, float, int)>[2];
@@ -456,17 +455,11 @@ namespace BattleSystemECS.Systems
             // on a per-hit roll. On a successful deflect, the projectile is fully nullified
             // (no pierce immunity / thorns / fragmentation side-effects are triggered, and the
             // damage queue is not enqueued). This is purely a damage filter — deflection does not
-            // ricochet, bounce, or return to attacker. RNG call is wrapped in _damageQueueLock to
-            // keep System.Random safe (consistent with the rest of ResolveHit, which already locks
-            // around any state shared with concurrent code paths).
+            // ricochet, bounce, or return to attacker; the RNG belongs to this battle loop.
             float deflectChance = store.EnemyDeflectChance[targetId];
             if (deflectChance > 0f)
             {
-                bool deflected;
-                lock (_damageQueueLock)
-                {
-                    deflected = _deflectRng.NextDouble() < deflectChance;
-                }
+                bool deflected = _deflectRng.NextDouble() < deflectChance;
                 if (deflected)
                 {
                     // Deflected — early-exit without applying damage, pierce, thorns, or fragments.
@@ -498,16 +491,10 @@ namespace BattleSystemECS.Systems
             float thornsRatio = store.EnemyThornsRatio[targetId];
             if (thornsRatio > 0f && damage > 0f)
             {
-                lock (_damageQueueLock)
-                {
-                    _thornsQueue[_thornsQueueIdx].Add((playerId, damage * thornsRatio, targetId));
-                }
+                _thornsQueue[_thornsQueueIdx].Add((playerId, damage * thornsRatio, targetId));
             }
 
-            lock (_damageQueueLock)
-            {
-                _damageQueue[_damageQueueIdx].Add((target, damage, playerId));
-            }
+            _damageQueue[_damageQueueIdx].Add((target, damage, playerId));
 
             // Fragmentation: spawn child projectiles on impact
             int fragCount = _projFragmentCount[projId];

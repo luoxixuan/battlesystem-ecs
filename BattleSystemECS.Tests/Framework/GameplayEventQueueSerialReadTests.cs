@@ -1,39 +1,43 @@
 using System;
-using System.Reflection;
 using System.Threading;
+using BattleSystemECS.Core;
 using BattleSystemECS.Core.GAS;
 using Xunit;
 
 namespace BattleSystemECS.Tests.Framework
 {
-    /// <summary>
-    /// GetSerialRef 串行前提：Debug 构建下与持有队列锁的并发发布者重叠时抛出，无并发时正常按引用读取。
-    /// </summary>
     public sealed class GameplayEventQueueSerialReadTests
     {
 #if DEBUG
         [Fact]
-        public void SerialReadThrowsWhileAnotherThreadHoldsQueueLock()
+        public void BoundBattleRejectsQueueReadAndPublicationFromNonOwnerThread()
         {
-            var queue = new GameplayEventQueue(4);
-            Assert.True(queue.TryPublish(new GameplayEvent(GameplayEventType.HitConfirmed, default, default, 1L)));
-            // 模拟正在发布的另一线程：持有队列内部锁（测试经反射取得私有锁对象）
-            object sync = typeof(GameplayEventQueue).GetField("_sync", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(queue)!;
-            using var held = new ManualResetEventSlim();
-            using var release = new ManualResetEventSlim();
-            var publisher = new Thread(() => { lock (sync) { held.Set(); release.Wait(); } });
-            publisher.Start();
-            held.Wait();
-            try
+            using var store = new ComponentStore();
+            var queue = store.DamageResolver.Events;
+            var evt = new GameplayEvent(GameplayEventType.HitConfirmed, default, default, 1L);
+            Assert.True(queue.TryPublish(evt));
+            store.BindOwnerThread();
+
+            Exception? ownerError = null;
+            Exception? readError = null;
+            Exception? publishError = null;
+            var worker = new Thread(() =>
             {
-                Assert.Throws<InvalidOperationException>(() => { var e = queue.GetSerialRef(0); _ = e.Type; });
-            }
-            finally
-            {
-                release.Set();
-                publisher.Join();
-            }
+                ownerError = Record.Exception(() => store.AssertOwnerThread());
+                readError = Record.Exception(() => { _ = queue.GetSerialRef(0).Type; });
+                publishError = Record.Exception(() => { queue.TryPublish(evt); });
+            });
+            worker.IsBackground = true;
+            worker.Start();
+            Assert.True(worker.Join(TimeSpan.FromSeconds(5)), "Owner-thread guard should fail promptly.");
+
+            Assert.IsType<InvalidOperationException>(ownerError);
+            Assert.IsType<InvalidOperationException>(readError);
+            Assert.IsType<InvalidOperationException>(publishError);
+            Assert.Equal(1, queue.Count);
             Assert.Equal(GameplayEventType.HitConfirmed, queue.GetSerialRef(0).Type);
+            Assert.True(queue.TryPublish(evt));
+            Assert.Equal(2, queue.Count);
         }
 #endif
     }

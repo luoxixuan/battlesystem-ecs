@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
 using BattleSystemECS.Core;
 using BattleSystemECS.Components;
 using BattleSystemECS.Config;
@@ -194,7 +193,7 @@ namespace BattleSystemECS.Systems
             List<(int bounceLevel, int enemyId, float damage, int playerId, int towerId)> bounce = _bounceDamageQueue[_bounceDamageQueueIdx];
             List<(int enemyId, float damage, int playerId, int towerId, int fragCount, float fragRange)> fragment = _fragmentQueue[_fragmentQueueIdx];
 
-            // 按活跃塔索引和塔内收集顺序提交，结果不依赖 Parallel.For 的调度顺序。
+            // 按活跃塔索引和塔内收集顺序提交，结果不依赖 收集调度顺序。
             for (int i = 0; i < towerCount; i++)
             {
                 TowerCollectBuffer collect = _towerCollectBuffers[i];
@@ -531,7 +530,6 @@ namespace BattleSystemECS.Systems
         }
 
         // 少于该塔数时 Update 走纯串行驱动（TPL 启停/跨核同步开销大于并行收益）
-        private const int ParallelMinTowers = 8;
 
         public void Update(float deltaTime)
         {
@@ -564,7 +562,7 @@ namespace BattleSystemECS.Systems
                 return dx * dx + dy * dy;
             }
 
-            Action<int> towerBody = ti =>
+            void CollectTower(int ti)
             {
                 TowerCollectBuffer collect = _towerCollectBuffers[ti];
                 int towerId = activeTowerIds[ti];
@@ -1175,7 +1173,7 @@ namespace BattleSystemECS.Systems
                             if (store.EnemyPhaserPhaseActive[bestTarget])
                             {
                                 baseDmg = 0f;
-                                return;  // skip the rest of the inner attack block (we're inside a Parallel.For lambda)
+                                return;  // skip the rest of the inner attack block (we're inside a tower collector)
                             }
                             // Step 1: apply armor penetration (attacker's penetration ratio)
                             float effectiveArmor = store.EnemyArmor[bestTarget] * (1f - _armorPenetration);
@@ -1221,7 +1219,7 @@ namespace BattleSystemECS.Systems
                     // Note: True damage is NOT exempted here — I-frames are a time-lock, not a damage
                     // type. Per the design doc, I-frames block ALL damage including True; if a future
                     // tower needs to bypass I-frames, expose EnemyInvulnOnHitFrames=0 on the target enemy.
-                    // We're inside a Parallel.For lambda, so 'return' (not 'continue') skips the
+                    // We're inside a tower collector, so 'return' (not 'continue') skips the
                     // current iteration.
                     if (store.EnemyInvulnFramesLeftSlots[bestTarget] > 0)
                     {
@@ -1582,7 +1580,7 @@ namespace BattleSystemECS.Systems
                     // No enemy in range → fall back to attacking the nearest destructible in range.
                     // Lower priority than enemies (fires only when bestTarget == -1). Zero overhead
                     // when ActiveObstacleIds is empty (the common case). Effect is resolved serially
-                    // after the Parallel.For in the ResolveDestructibleDamage() pass below.
+                    // after tower collection in the ResolveDestructibleDamage() pass below.
                     int dstrCount = store.ActiveObstacleIds.Count;
                     if (dstrCount > 0)
                     {
@@ -1618,14 +1616,10 @@ namespace BattleSystemECS.Systems
                         }
                     }
                 }
-            };
+            }
 
-            // 低于并行阈值时纯串行驱动 —— 少量塔时 TPL 启停 + 跨核同步开销超过并行收益
-            //（基准场景 2 座塔；实战上限 ~150 座）。并行路径与原先行为一致（同一 lambda 体）。
-            if (activeTowerIds.Count >= ParallelMinTowers)
-                Parallel.For(0, activeTowerIds.Count, ParallelOptionsCache.HotPath, towerBody);
-            else
-                for (int tiSeq = 0; tiSeq < activeTowerIds.Count; tiSeq++) towerBody(tiSeq);
+            for (int ti = 0; ti < activeTowerIds.Count; ti++)
+                CollectTower(ti);
 
             DrainTowerCollectBuffers(activeTowerIds.Count);
 
@@ -2036,8 +2030,6 @@ namespace BattleSystemECS.Systems
             // Phase 2e (serial): resolve thorns damage reflect (enemy -> player)
             ResolveThornsDamage();
 
-            System.Threading.Thread.MemoryBarrier(); // ensure drain completes
-
             // Phase 3 (serial): apply tower debuffs (stun/slow from Basic/EMP/Doom towers, Frost slow, Firewall DoT)
             int debuffReadIdx = _debuffQueueIdx;
             int debuffWriteIdx = 1 - _debuffQueueIdx;
@@ -2159,8 +2151,6 @@ namespace BattleSystemECS.Systems
             // their affix triggers are intentionally not delivered, matching the
             // "no EnemyHit when finalDamage=0" rule for the primary hit path.
             _critFiredThisFrame.Clear();
-
-            System.Threading.Thread.MemoryBarrier();
         }
 
         /// <summary>
@@ -3001,7 +2991,7 @@ namespace BattleSystemECS.Systems
         /// as a crit — the Remove() in the caller ensures we fire EnemyCrit exactly once
         /// per crit attack (not once per damage entry from the same attack).
         ///
-        /// AttackerKind=1 (tower attack). Both events dispatched serially after Parallel.For
+        /// AttackerKind=1 (tower attack). Both events dispatched serially after tower collection
         /// completes, so subscribers see a stable snapshot of the world.
         /// </summary>
         private void PublishTowerHitEvent(int enemyId, int towerId, float damage, bool isCrit)

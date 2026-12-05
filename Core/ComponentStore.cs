@@ -1,9 +1,8 @@
 ﻿using System;
 using System.Buffers;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading;
+using System.Diagnostics;
 using BattleSystemECS.Components;
 using BattleSystemECS.Core;
 using BattleSystemECS.Config;
@@ -177,7 +176,7 @@ namespace BattleSystemECS.Core
                 return BattleSystemECS.Core.GAS.EntityTombstone.Alive;
             return BattleSystemECS.Core.GAS.EntityTombstone.Dead;
         }
-        public bool IsEnemyPendingDeath(int enemyId) => (uint)enemyId < MAX_ENTITIES && Volatile.Read(ref _enemyDeathPending[enemyId]) != 0;
+        public bool IsEnemyPendingDeath(int enemyId) => (uint)enemyId < MAX_ENTITIES && _enemyDeathPending[enemyId] != 0;
 
         // Expose as read-only references — zero allocation on read. All writes go through internal API (Add/Remove).
         // Caller responsibility: read-only access only. Consistent with ref-return patterns in ECS frameworks.
@@ -248,19 +247,17 @@ namespace BattleSystemECS.Core
             return GetTerrain((int)worldX, (int)worldY);
         }
 
-        // Preserve LIFO reuse and thread safety without allocating a linked node per kill.
-        private readonly object _freeEntityIdsSync = new object();
+        // Preserve owner-thread LIFO reuse without allocating a linked node per kill.
+
         private readonly Stack<int> _freeEntityIds = new Stack<int>(1024);
-        private int _freeEntityCount;
 
         private bool TryPopFreeEntityId(out int entityId)
         {
-            lock (_freeEntityIdsSync)
             {
                 if (_freeEntityIds.Count != 0)
                 {
                     entityId = _freeEntityIds.Pop();
-                    Volatile.Write(ref _freeEntityCount, _freeEntityIds.Count);
+
                     return true;
                 }
             }
@@ -268,13 +265,14 @@ namespace BattleSystemECS.Core
             return false;
         }
         private readonly Dictionary<int, string> entityNames = new Dictionary<int, string>();
-        private readonly object entityNamesLock = new object(); // H-1: thread-safe access to entityNames
+
         private readonly int[] _entityNameVersions = new int[MAX_ENTITIES];
-        private readonly object activeIdsLock = new object(); // BUG-2: thread-safe _activeEnemyIds/_activeTowerIds removal
+
 
         // For test setup only — use AddEnemy() / DestroyEntity() in production code
         public void AddActiveEnemyId(int id)
         {
+            AssertOwnerThread();
             _activeEnemyIds.Add(id);
             _enemyIndexInList[id] = _activeEnemyIds.Count - 1;
         }
@@ -309,15 +307,15 @@ namespace BattleSystemECS.Core
             _towerIndexInList[entityId] = -1;
         }
 
-        // Ping-pong double-buffer: eliminates per-frame new ConcurrentBag<>() allocation
+        // Ping-pong double-buffer: eliminates per-frame new List<>() allocation
         private readonly struct DeathEntry { public readonly int EnemyId, PlayerId, Generation; public readonly long Sequence; public readonly GAS.EntityHandle Source; public DeathEntry(int enemyId, int playerId, int generation, long sequence, GAS.EntityHandle source) { EnemyId = enemyId; PlayerId = playerId; Generation = generation; Sequence = sequence; Source = source; } }
-        private ConcurrentBag<DeathEntry>[] _deathQueue = new ConcurrentBag<DeathEntry>[2];
+        private List<DeathEntry>[] _deathQueue = new List<DeathEntry>[2];
         private int _deathQueueIdx = 0;
         private readonly List<DeathEntry> _deathBatch = new List<DeathEntry>(256);
         private int _preparedDeathCount;
 
         // Tower kill queue: (enemyId, playerId, towerId) — parallel-safe
-        private ConcurrentBag<(int, int, int)>[] _towerKillQueue = new ConcurrentBag<(int, int, int)>[2];
+        private List<(int, int, int)>[] _towerKillQueue = new List<(int, int, int)>[2];
         private int _towerKillQueueIdx = 0;
 
         private bool _deathQueueResolved = false;
@@ -325,54 +323,54 @@ namespace BattleSystemECS.Core
         private readonly int[] _enemyDeathPending = new int[MAX_ENTITIES];
         private long _deathEnqueueCount;
         private int _frameSequence;
-        public long DeathEnqueueCount => Interlocked.Read(ref _deathEnqueueCount);
+        public long DeathEnqueueCount => _deathEnqueueCount;
         public long DeathResolveCount { get; private set; }
 
         // Combo kill callback — fired once per killed enemy during ResolveEnemiesKilledThisFrame.
         // Safe for serial use only (called from the resolve loop inside a foreach).
-        private readonly object _enemyKilledSubscriberSync = new object();
+
         private Action<int, int> _onEnemyKilled;
         private Action<int, int>[] _enemyKilledSubscribers = Array.Empty<Action<int, int>>();
         public event Action<int, int> OnEnemyKilled
         {
-            add { lock (_enemyKilledSubscriberSync) { _onEnemyKilled += value; RebuildEnemyKilledSubscribers(); } }
-            remove { lock (_enemyKilledSubscriberSync) { _onEnemyKilled -= value; RebuildEnemyKilledSubscribers(); } }
+            add { AssertOwnerThread(); _onEnemyKilled += value; RebuildEnemyKilledSubscribers(); }
+            remove { AssertOwnerThread(); _onEnemyKilled -= value; RebuildEnemyKilledSubscribers(); }
         }
         internal int EnemyKilledSubscriberCount => _enemyKilledSubscribers.Length;
         // Tower kill callback — fired when a tower scores the killing blow.
-        // Parameters: (enemyId, playerId, towerId). Thread-safe, serial context.
-        private readonly object _towerKillSubscriberSync = new object();
+        // Parameters: (enemyId, playerId, towerId). Owner-thread context.
+
         private Action<int, int, int> _onTowerKill;
         private Action<int, int, int>[] _towerKillSubscribers = Array.Empty<Action<int, int, int>>();
         public event Action<int, int, int> OnTowerKill
         {
-            add { lock (_towerKillSubscriberSync) { _onTowerKill += value; RebuildTowerKillSubscribers(); } }
-            remove { lock (_towerKillSubscriberSync) { _onTowerKill -= value; RebuildTowerKillSubscribers(); } }
+            add { AssertOwnerThread(); _onTowerKill += value; RebuildTowerKillSubscribers(); }
+            remove { AssertOwnerThread(); _onTowerKill -= value; RebuildTowerKillSubscribers(); }
         }
         internal int TowerKillSubscriberCount => _towerKillSubscribers.Length;
 
         private void RebuildEnemyKilledSubscribers()
         {
-            if (_onEnemyKilled == null) { Volatile.Write(ref _enemyKilledSubscribers, Array.Empty<Action<int, int>>()); return; }
+            if (_onEnemyKilled == null) { _enemyKilledSubscribers = Array.Empty<Action<int, int>>(); return; }
             Delegate[] invocation = _onEnemyKilled.GetInvocationList();
             var subscribers = new Action<int, int>[invocation.Length];
             for (int i = 0; i < invocation.Length; i++) subscribers[i] = (Action<int, int>)invocation[i];
-            Volatile.Write(ref _enemyKilledSubscribers, subscribers);
+            _enemyKilledSubscribers = subscribers;
         }
 
         private void RebuildTowerKillSubscribers()
         {
-            if (_onTowerKill == null) { Volatile.Write(ref _towerKillSubscribers, Array.Empty<Action<int, int, int>>()); return; }
+            if (_onTowerKill == null) { _towerKillSubscribers = Array.Empty<Action<int, int, int>>(); return; }
             Delegate[] invocation = _onTowerKill.GetInvocationList();
             var subscribers = new Action<int, int, int>[invocation.Length];
             for (int i = 0; i < invocation.Length; i++) subscribers[i] = (Action<int, int, int>)invocation[i];
-            Volatile.Write(ref _towerKillSubscribers, subscribers);
+            _towerKillSubscribers = subscribers;
         }
 
         internal void NotifyTowerKillSubscribers(int enemyId, int playerId, int towerId)
         {
             Exception callbackFailure = null;
-            Action<int, int, int>[] subscribers = Volatile.Read(ref _towerKillSubscribers);
+            Action<int, int, int>[] subscribers = _towerKillSubscribers;
             for (int i = 0; i < subscribers.Length; i++)
             {
                 try { subscribers[i](enemyId, playerId, towerId); }
@@ -383,6 +381,7 @@ namespace BattleSystemECS.Core
 
         public void BeginFrame()
         {
+            AssertOwnerThread();
             if (_deathResolveBlocked)
             {
                 // Keep the blocked death batch in place; only clear transient facts
@@ -395,15 +394,15 @@ namespace BattleSystemECS.Core
                 return;
             }
             // 检测帧生命周期错误：上一帧未完成死亡结算就再次 BeginFrame。
-            if (!_deathQueue[_deathQueueIdx].IsEmpty && !_deathQueueResolved)
+            if (_deathQueue[_deathQueueIdx].Count != 0 && !_deathQueueResolved)
             {
                 throw new InvalidOperationException(
                     "BeginFrame() called but ResolveEnemiesKilledThisFrame() was not called " +
                     "for the previous frame. Deaths may have been discarded.");
             }
-            // A callback may have queued a cascade into the current write bag after the
+            // A callback may have queued a cascade into the current write buffer after the
             // prior batch committed. Preserve that bag across BeginFrame for retry.
-            if (_deathQueue[_deathQueueIdx].IsEmpty)
+            if (_deathQueue[_deathQueueIdx].Count == 0)
             {
                 _deathQueueIdx = 1 - _deathQueueIdx;
                 _deathQueue[_deathQueueIdx].Clear();
@@ -508,31 +507,35 @@ namespace BattleSystemECS.Core
         }
 
         /// <summary>
-        /// Queue an enemy death from a parallel context. Thread-safe.
+        /// Queue an enemy death on the simulation owner thread.
         /// Must be matched with a later call to ResolveEnemiesKilledThisFrame().
         /// </summary>
         public void QueueEnemyDeath(int enemyId, int playerId, long sequence = 0L, GAS.EntityHandle source = default(GAS.EntityHandle))
         {
+            AssertOwnerThread();
             // H-11 fix: validate IDs are within valid range before queueing
             if (!IsValidEntity(enemyId)) return;
             if (!IsValidPlayer(playerId)) return;
-            if (Interlocked.CompareExchange(ref _enemyDeathPending[enemyId], 1, 0) != 0) return;
-            Interlocked.Increment(ref _deathEnqueueCount);
+            if (_enemyDeathPending[enemyId] != 0) return;
+            _enemyDeathPending[enemyId] = 1;
+            _deathEnqueueCount++;
             _deathQueue[_deathQueueIdx].Add(new DeathEntry(enemyId, playerId, GetEntityHandle(enemyId).Generation, sequence, source));
         }
 
         internal long AllocateGameplaySequence(int targetId)
         {
-            int ordinal = Interlocked.Increment(ref _frameSequence);
+            AssertOwnerThread();
+            int ordinal = ++_frameSequence;
             return ((long)CurrentFrame << 32) | (uint)ordinal;
         }
 
         /// <summary>
-        /// Queue a tower kill event from a parallel or serial context.
+        /// Queue a tower kill event on the simulation owner thread.
         /// The towerId is used by TowerExperienceSystem to grant XP.
         /// </summary>
         public void QueueTowerKill(int enemyId, int playerId, int towerId)
         {
+            AssertOwnerThread();
             if (!IsValidEntity(enemyId)) return;
             if (!IsValidPlayer(playerId)) return;
             if (!IsValidEntity(towerId)) return;
@@ -549,23 +552,22 @@ namespace BattleSystemECS.Core
             int writeIdx = 1 - _towerKillQueueIdx;
             _towerKillQueueIdx = writeIdx;
             var queue = _towerKillQueue[readIdx];
-            if (queue.IsEmpty) return;
-            if (Volatile.Read(ref _towerKillSubscribers).Length == 0)
+            if (queue.Count == 0) return;
+            if (_towerKillSubscribers.Length == 0)
             {
                 queue.Clear();
                 return;
             }
 
-            // Parallel producers have joined before this drain, and callbacks enqueue
-            // to the other bag. CopyTo uses the same per-queue snapshot traversal as
-            // the old foreach/ToArray on .NET and Unity IL2CPP, unlike TryTake.
+            // Preserve the old single-producer LIFO snapshot and the existing
+            // reentrant callback boundary; callbacks enqueue to the other buffer.
             int count = queue.Count;
             var pool = ArrayPool<(int, int, int)>.Shared;
             var snapshot = pool.Rent(count);
             Exception callbackFailure = null;
             try
             {
-                queue.CopyTo(snapshot, 0);
+                for (int i = 0; i < count; ++i) snapshot[i] = queue[count - 1 - i];
                 for (int i = 0; i < count; i++)
                 {
                     var (enemyId, playerId, towerId) = snapshot[i];
@@ -580,10 +582,11 @@ namespace BattleSystemECS.Core
 
         /// <summary>
         /// Serially process all queued enemy deaths this frame.
-        /// Call once per turn AFTER all parallel systems have run.
+        /// Call once per turn after collection is complete.
         /// </summary>
         public void ResolveEnemiesKilledThisFrame()
         {
+            AssertOwnerThread();
             if (!TryPrepareDeathBatch()) return;
             DispatchPreparedEnemyDeaths();
         }
@@ -646,14 +649,16 @@ namespace BattleSystemECS.Core
         /// </summary>
         private bool TryPrepareDeathBatch()
         {
+            AssertOwnerThread();
             if (_preparedDeathReadIdx >= 0)
                 throw new InvalidOperationException("Prepared death callbacks must be dispatched before preparing another batch.");
             _deathBatch.Clear();
             _preparedDeathCount = 0;
             var source = _deathQueue[_deathQueueIdx];
-            DeathEntry taken;
-            while (source.TryTake(out taken))
-                _deathBatch.Add(taken);
+            // Preserve former single-producer bag traversal, newest entry first.
+            for (int i = source.Count - 1; i >= 0; --i)
+                _deathBatch.Add(source[i]);
+            source.Clear();
             int write = 0;
             for (int i = 0; i < _deathBatch.Count; i++)
             {
@@ -662,7 +667,7 @@ namespace BattleSystemECS.Core
                 if (!IsValidEntity(enemyId) || !EnemyActive[enemyId] ||
                     GetEntityHandle(enemyId).Generation != entry.Generation)
                 {
-                    if (IsValidEntity(enemyId)) Volatile.Write(ref _enemyDeathPending[enemyId], 0);
+                    if (IsValidEntity(enemyId)) _enemyDeathPending[enemyId] = 0;
                     continue;
                 }
                 _deathBatch[write++] = entry;
@@ -706,6 +711,7 @@ namespace BattleSystemECS.Core
 
         internal void DispatchPreparedEnemyDeaths()
         {
+            AssertOwnerThread();
             if(_preparedDeathReadIdx<0)
             {
                 if (_deathResolveBlocked) return;
@@ -717,7 +723,7 @@ namespace BattleSystemECS.Core
                 var entry = _deathBatch[i];
                 int enemyId = entry.EnemyId; int playerId = entry.PlayerId;
                 if (GetEntityHandle(enemyId).Generation != entry.Generation) continue;
-                Volatile.Write(ref _enemyDeathPending[enemyId], 0);
+                _enemyDeathPending[enemyId] = 0;
                 if (!EnemyActive[enemyId]) continue; // already destroyed this frame
                 EntityHandle oldTarget = new EntityHandle(enemyId, entry.Generation);
                 EntityHandle oldSource = entry.Source.IsValid ? entry.Source : GetEntityHandle(playerId);
@@ -803,7 +809,7 @@ namespace BattleSystemECS.Core
                 var entry = _deathBatch[i];
                 int enemyId = entry.EnemyId;
                 if (GetEntityHandle(enemyId).Generation != entry.Generation || !EnemyActive[enemyId]) continue;
-                Action<int, int>[] subscribers = Volatile.Read(ref _enemyKilledSubscribers);
+                Action<int, int>[] subscribers = _enemyKilledSubscribers;
                 for (int s = 0; s < subscribers.Length; s++)
                 {
                     try { subscribers[s](enemyId, entry.PlayerId); }
@@ -825,6 +831,31 @@ namespace BattleSystemECS.Core
             if (callbackFailure != null) throw callbackFailure;
         }
 
+        // A world is single-owner, not process-global. Setup may finish on a different
+        // thread before the scheduler binds the first successful Tick.
+        private int _ownerThreadId;
+
+        [Conditional("DEBUG")]
+        internal void BindOwnerThread()
+        {
+            if (_ownerThreadId == 0) _ownerThreadId = Environment.CurrentManagedThreadId;
+            AssertOwnerThread();
+        }
+
+        [Conditional("DEBUG")]
+        internal void AssertOwnerThread()
+        {
+            if (_ownerThreadId != 0 && _ownerThreadId != Environment.CurrentManagedThreadId)
+                throw new InvalidOperationException("Battle simulation must be accessed on its owner thread.");
+        }
+
+        [Conditional("DEBUG")]
+        internal void ResetOwnerThread()
+        {
+            AssertOwnerThread();
+            _ownerThreadId = 0;
+        }
+
         public ComponentStore()
         {
             Determinism = new DeterminismContext();
@@ -832,12 +863,16 @@ namespace BattleSystemECS.Core
             DamageResolver = new GAS.DamageResolver(this);
             GameplayEffectsRuntime = new GAS.GameplayEffectRuntime(this);
             GameplayTriggersRuntime = new GAS.GameplayTriggerRuntime(this, GameplayEffectsRuntime);
+            GameplayEffectsRuntime.Events.AttachOwner(this);
+            GameplayEffectsRuntime.AbortEvents.AttachOwner(this);
+            GameplayTriggersRuntime.NextEvents.AttachOwner(this);
+            GameplayTriggersRuntime.AbortEvents.AttachOwner(this);
             // Initialize ping-pong death queue buffers
-            _deathQueue[0] = new ConcurrentBag<DeathEntry>();
-            _deathQueue[1] = new ConcurrentBag<DeathEntry>();
+            _deathQueue[0] = new List<DeathEntry>();
+            _deathQueue[1] = new List<DeathEntry>();
             // Initialize tower kill queue buffers
-            _towerKillQueue[0] = new ConcurrentBag<(int, int, int)>();
-            _towerKillQueue[1] = new ConcurrentBag<(int, int, int)>();
+            _towerKillQueue[0] = new List<(int, int, int)>();
+            _towerKillQueue[1] = new List<(int, int, int)>();
             // Initialize per-enemy time scale to 1f (normal speed) for all slots
             // ChronoTowerSystem accumulates the minimum (slowest) from nearby towers each frame
             for (int i = 0; i < MAX_ENTITIES; i++)
@@ -898,6 +933,7 @@ namespace BattleSystemECS.Core
 
         public int CreateEntity()
         {
+            AssertOwnerThread();
             if (TryPopFreeEntityId(out int entityId))
             {
                 if (entityId >= 0 && entityId < MAX_ENTITIES)
@@ -911,7 +947,7 @@ namespace BattleSystemECS.Core
                     return entityId;
                 }
             }
-            int entityId2 = Interlocked.Increment(ref nextEntityId) - 1;
+            int entityId2 = nextEntityId++;
             if (entityId2 >= MAX_ENTITIES) return -1;
             _entityGenerations[entityId2] = 1;
             EnemyActionEnum[entityId2] = EnemyActionType.None;
@@ -928,8 +964,9 @@ namespace BattleSystemECS.Core
 
         public void DestroyEntity(int entityId)
         {
+            AssertOwnerThread();
             if (!IsValidEntity(entityId)) return;
-            Volatile.Write(ref _enemyDeathPending[entityId], 0);
+            _enemyDeathPending[entityId] = 0;
             // Path modifiers share entity slots; remove the index entry before recycling an active slot.
             if (PathModifierActive[entityId]) DeactivatePathModifier(entityId);
             ClearComputedAttributes(entityId);
@@ -961,8 +998,7 @@ namespace BattleSystemECS.Core
             TagState.ClearEntity(entityId);
             PositionActive[entityId] = false;
             ReleaseEntityAbilities(entityId);
-            // H-1 fix: lock around dictionary removal (thread-safe)
-            lock (entityNamesLock)
+            // Owner-thread cleanup of stored and deferred names.
             {
                 entityNames.Remove(entityId);
                 _deferredWaveNames.Remove(entityId);
@@ -971,7 +1007,7 @@ namespace BattleSystemECS.Core
             // ── Phase 3: archetype-specific cleanup ────────────────────────────────
             if (wasEnemy)
             {
-                lock (activeIdsLock) { RemoveEnemyFromList(entityId); }
+                { RemoveEnemyFromList(entityId); }
                 EnemyActive[entityId] = false;
 
                 EnemyHealth[entityId] = 0f;
@@ -1294,7 +1330,7 @@ namespace BattleSystemECS.Core
 
             if (wasTower)
             {
-                lock (activeIdsLock) { RemoveTowerFromList(entityId); }
+                { RemoveTowerFromList(entityId); }
                 // Round 95: release the tile this tower occupied so future
                 // PlaceTower / RelocateTower can claim it again. Read position
                 // BEFORE zeroing the position fields below.
@@ -1510,10 +1546,9 @@ namespace BattleSystemECS.Core
                     }
                 }
             }
-            lock (_freeEntityIdsSync)
             {
                 _freeEntityIds.Push(entityId);
-                Volatile.Write(ref _freeEntityCount, _freeEntityIds.Count);
+
             }
             // Round 103 — Buff Share: notify per-system caches to drop stale base-speed entries
             // for the recycled entityId (Claude bug scan fix #2: stale cache on ID reuse).
@@ -1522,8 +1557,8 @@ namespace BattleSystemECS.Core
         }
 
         public int NextEntityId => nextEntityId;
-        public bool HasEntityCapacity => nextEntityId < MAX_ENTITIES || Volatile.Read(ref _freeEntityCount) != 0;
-        public int AvailableEntityCapacity => Math.Max(0, MAX_ENTITIES - Volatile.Read(ref nextEntityId)) + Volatile.Read(ref _freeEntityCount);
+        public bool HasEntityCapacity => nextEntityId < MAX_ENTITIES || _freeEntityIds.Count != 0;
+        public int AvailableEntityCapacity => Math.Max(0, MAX_ENTITIES - nextEntityId) + _freeEntityIds.Count;
 
         private readonly struct DeferredWaveName
         {
@@ -1544,11 +1579,11 @@ namespace BattleSystemECS.Core
         internal void SetWaveEnemyName(int id, string prefix, string type, int level, int wave,
             int typeIndex = -1, int sequence = -1)
         {
-            lock (entityNamesLock)
+            AssertOwnerThread();
             {
                 entityNames.Remove(id);
                 _deferredWaveNames[id] = new DeferredWaveName(prefix, type, level, wave, typeIndex, sequence);
-                if (IsValidEntity(id)) Interlocked.Increment(ref _entityNameVersions[id]);
+                if (IsValidEntity(id)) _entityNameVersions[id]++;
             }
         }
 
@@ -1559,9 +1594,9 @@ namespace BattleSystemECS.Core
 
         public string GetName(int entityId)
         {
-            // H-1 fix: lock around dictionary read (thread-safe)
+            AssertOwnerThread();
+            // GetName can materialize a deferred display name on the owner thread.
             // Bug#29 fix: TryGetValue is a single hash lookup vs ContainsKey+indexer double lookup
-            lock (entityNamesLock)
             {
                 if (entityNames.TryGetValue(entityId, out string name))
                 {
@@ -1580,18 +1615,18 @@ namespace BattleSystemECS.Core
 
         public void SetEntityName(int entityId, string name)
         {
-            // H-1 fix: lock around dictionary write (thread-safe)
-            lock (entityNamesLock)
+            AssertOwnerThread();
+            // Update the display name and version on the owner thread.
             {
                 _deferredWaveNames.Remove(entityId);
                 entityNames[entityId] = name;
                 if (IsValidEntity(entityId))
-                    Interlocked.Increment(ref _entityNameVersions[entityId]);
+                    _entityNameVersions[entityId]++;
             }
         }
 
         // 缓存同时校验实体 generation，避免槽位回收后复用旧名字对应的决策。
-        internal int GetEntityNameVersion(int entityId) => Volatile.Read(ref _entityNameVersions[entityId]);
+        internal int GetEntityNameVersion(int entityId) => _entityNameVersions[entityId];
 
         // ==================== 位置组件访问 ====================
 
@@ -1644,7 +1679,7 @@ namespace BattleSystemECS.Core
         /// - Do NOT hold the reference across frames — the next SetTurn() may invalidate it.
         /// - Do NOT mutate the returned list — DestroyEntity removes entries during
         ///   ResolveEnemiesKilledThisFrame(), which runs AFTER all systems in the main loop.
-        /// - Concurrent read access from Parallel.For within the same frame is safe.
+        /// - Read only on the simulation owner thread.
         ///
         /// Violating these rules causes: stale enumeration, IndexOutOfRange, or enemies
         /// vanishing mid-frame from a system that still holds a cached reference.
@@ -1652,7 +1687,7 @@ namespace BattleSystemECS.Core
         public List<int> GetCachedActiveEnemyIds()
         {
             // _activeEnemyIds is mutated only by AddEnemy/RemoveEntity — never during the
-            // parallel system chain within a frame. Safe to share as read-only reference.
+            // system chain within a frame on the owner thread.
             if (_activeEnemyIds.Count > 0)
                 return _activeEnemyIds;
             // Fallback: empty store (test / standalone usage). Return fresh copy.
@@ -1689,6 +1724,7 @@ namespace BattleSystemECS.Core
         /// </summary>
         public void Dispose()
         {
+            AssertOwnerThread();
             PositionX = null!; PositionY = null!; PositionActive = null!;
             PlayerAttackRange = null!; PlayerAttackSpeed = null!; PlayerAttackDamage = null!;
             PlayerMaxHealth = null!; PlayerCurrentHealth = null!; PlayerArmor = null!;

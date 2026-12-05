@@ -31,7 +31,6 @@ namespace BattleSystemECS.Systems
 
         // Ground target skill damage queue (shared with SkillSystem for GroundTarget area shape)
         private List<(int enemyId, float damage)>[] _skillDamageQueue = new List<(int, float)>[2];
-        private readonly object _skillDamageQueueLock = new object();
         private int _skillDamageQueueIdx = 0;
 
         public HealingZoneSystem(ComponentStore store, IRenderer? logger = null)
@@ -212,10 +211,7 @@ namespace BattleSystemECS.Systems
         /// </summary>
         public void QueueGroundTargetHeal(int targetId, float healAmount)
         {
-            lock (_skillDamageQueueLock)
-            {
-                _skillDamageQueue[_skillDamageQueueIdx].Add((targetId, healAmount));
-            }
+            _skillDamageQueue[_skillDamageQueueIdx].Add((targetId, healAmount));
         }
     }
 }

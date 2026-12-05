@@ -1,7 +1,6 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
-using System.Threading;
 using BattleSystemECS.Config;
 using BattleSystemECS.Components;
 
@@ -150,6 +149,7 @@ namespace BattleSystemECS.Core
             get => _phase;
             set
             {
+                store.AssertOwnerThread();
                 if (_phase == GameState.WavePhase && value != GameState.WavePhase)
                     RejectPhaseTransitionWork();
                 _phase = value;
@@ -266,6 +266,7 @@ namespace BattleSystemECS.Core
         public void Tick(float deltaTime, int turn)
         {
             FrameGraph graph = RequireFrameGraph();
+            store.BindOwnerThread();
             _executionContext.Reset(deltaTime, turn, _frameNumber++, PhaseContext.FromGameState(Phase));
             graph.Execute(_executionContext);
             LastTimeContext = _executionContext.Time;
@@ -331,7 +332,6 @@ namespace BattleSystemECS.Core
 
         internal void GraphPublishPersistentFrameState(NodeExecutionContext context)
         {
-            Thread.MemoryBarrier();
             LastPublishedPersistentFrame=context.Frame;
         }
 

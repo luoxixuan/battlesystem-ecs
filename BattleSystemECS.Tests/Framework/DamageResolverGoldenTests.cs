@@ -12,12 +12,14 @@ namespace BattleSystemECS.Tests.Framework
     public sealed class DamageResolverGoldenTests
     {
         [Fact]
-        public void ConcurrentDeathQueuePublishesOnlyOneEntry()
+        public void RepeatedDeathRequestsPublishOnlyOneEntry()
         {
             using (var store = new ComponentStore())
             {
                 int enemy = store.AddEnemy(0, 0, 1f, 1f, 1f, 1f, 1, 1);
-                System.Threading.Tasks.Parallel.For(0, 64, _ => store.QueueEnemyDeath(enemy, 0));
+                store.BindOwnerThread();
+                for (int i = 0; i < 64; i++) store.QueueEnemyDeath(enemy, 0);
+                Assert.Equal(1, store.DeathEnqueueCount);
                 store.ResolveEnemiesKilledThisFrame();
                 Assert.Equal(1, store.TotalKills);
                 Assert.False(store.EnemyActive[enemy]);

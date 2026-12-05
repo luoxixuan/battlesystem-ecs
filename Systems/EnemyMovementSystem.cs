@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
 using BattleSystemECS.Components;
 using BattleSystemECS.Core;
 using BattleSystemECS.Config;
@@ -52,7 +51,6 @@ namespace BattleSystemECS.Systems
 
         public EnemyMovementSystem(Core.ComponentStore store, int playerId, int mapWidth = 10, Config.GameConfig gameConfig = null)
         {
-            _moveSlotAction = MoveParallelSlot;
             this.store = store;
             this.playerId = playerId;
             this.mapWidthMinusOne = mapWidth - 1f;
@@ -129,13 +127,6 @@ namespace BattleSystemECS.Systems
         // (injected via SetBossTrailSystem). When null, the per-enemy trail trigger check
         // is a single null-check and skipped entirely (zero overhead on the common case).
         private global::BattleSystemECS.Content.Contracts.IBossTrailCollector _bossTrailSystem;
-
-        private readonly Action<int> _moveSlotAction;
-
-        private void MoveParallelSlot(int i) => MoveSlot(_activeEnemyList, i);
-
-        private void RunMoveSlotParallel(int count) =>
-            Parallel.For(0, count, ParallelOptionsCache.HotPath, _moveSlotAction);
 
         private void MoveSlot(System.Collections.Generic.List<int> activeEnemyIds, int i)
         {
@@ -764,15 +755,8 @@ switch (actionEnum)
             _bossTrailSystem?.BeginCollect(activeEnemyIds.Count);
 
             int count = activeEnemyIds.Count;
-            if (count <= ParallelOptionsCache.SmallEnemyBatch || Environment.ProcessorCount == 1)
-            {
-                for (int i = 0; i < count; i++)
-                    MoveSlot(activeEnemyIds, i);
-            }
-            else
-            {
-                RunMoveSlotParallel(count);
-            }
+            for (int i = 0; i < count; i++)
+                MoveSlot(activeEnemyIds, i);
 
             // ── Serial pass: tile-stacking penalty ──
             // Count how many enemies share each cell using the *just-moved* positions.

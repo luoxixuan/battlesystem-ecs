@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
 using BattleSystemECS.Core;
 using BattleSystemECS.Config;
 
@@ -80,7 +79,10 @@ namespace BattleSystemECS.Systems
             _linkCollectCount=activeEnemies.Count;
 
             // Phase 1 (parallel): each LifeLinker scans for nearby link candidates and queues link events
-            Parallel.For(0, activeEnemies.Count, ParallelOptionsCache.HotPath, i =>
+            for (int serialIndex = 0; serialIndex < activeEnemies.Count; serialIndex++)
+                UpdateLifeLinkSlot(serialIndex);
+
+            void UpdateLifeLinkSlot(int i)
             {
                 int enemyId = activeEnemies[i];
                 if (!store.EnemyActive[enemyId])
@@ -149,7 +151,7 @@ namespace BattleSystemECS.Systems
                     _linkCandidates[i]=new LinkCandidate(enemyId,bestTarget,defId);
                     _hasLinkCandidate[i]=true;
                 }
-            });
+            }
 
             // 按活跃敌人索引顺序建立链接，不依赖并行调度。
             for(int i=0;i<_linkCollectCount;i++)
@@ -354,7 +356,10 @@ namespace BattleSystemECS.Systems
             var enemies = _activeEnemyList;
             if (enemies == null) return;
 
-            Parallel.For(0, enemies.Count, ParallelOptionsCache.HotPath, i =>
+            for (int serialIndex = 0; serialIndex < enemies.Count; serialIndex++)
+                TickLifeLinkSlot(serialIndex);
+
+            void TickLifeLinkSlot(int i)
             {
                 int enemyId = enemies[i];
                 if (!store.EnemyActive[enemyId] || !store.EnemyIsLifeLinker[enemyId])
@@ -365,7 +370,7 @@ namespace BattleSystemECS.Systems
                 {
                     store.EnemyLifeLinkCooldownLeft[enemyId] = Math.Max(0f, cooldown - deltaTime);
                 }
-            });
+            }
         }
 
         private void EnsureLinkCapacity(int count)

@@ -1,5 +1,4 @@
 using System;
-using System.Threading.Tasks;
 using BattleSystemECS.Core;
 using BattleSystemECS.Components;
 using BattleSystemECS.Core.GAS;
@@ -92,7 +91,10 @@ namespace BattleSystemECS.Systems
             Array.Clear(_hasBleedEvent,0,count);
             _bleedCollectCount=count;
 
-            Parallel.For(0, count, ParallelOptionsCache.HotPath, i =>
+            for (int serialIndex = 0; serialIndex < count; serialIndex++)
+                CollectBleedSlot(serialIndex);
+
+            void CollectBleedSlot(int i)
             {
                 int enemyId = activeEnemyIds[i];
                 if (!store.EnemyActive[enemyId]) return;
@@ -136,7 +138,7 @@ namespace BattleSystemECS.Systems
                 {
                     store.EnemyBleedDurationLeft[enemyId] = durLeft;
                 }
-            });
+            }
         }
 
         /// <summary>

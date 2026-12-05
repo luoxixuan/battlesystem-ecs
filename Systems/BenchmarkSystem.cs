@@ -1,8 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Threading;
-using System.Threading.Tasks;
 using BattleSystemECS.Core;
 using BattleSystemECS.Core.GAS;
 using BattleSystemECS.Config;
@@ -434,7 +432,7 @@ namespace BattleSystemECS.Systems
                 sw.Restart(); store.RebuildSpatialGrid(); tGridRebuild += sw.ElapsedTicks;
                 sw.Restart();
 
-                // Merged Movement + PlayerAttack in one Parallel.For
+                // Merged Movement + PlayerAttack in one ordered batch loop
                 // 缓存活跃列表：GetAllActiveEnemyIds() 每帧 new 一个 10K 的 List（40KB Gen0），
                 // 本帧内只读且无死亡结算（Resolve 在并行循环后），用共享引用是安全的。
                 var activeList = store.GetCachedActiveEnemyIds();
@@ -460,7 +458,10 @@ namespace BattleSystemECS.Systems
                 const int batchSize = 512;
                 int numBatches = (count + batchSize - 1) / batchSize;
 
-                Parallel.For(0, numBatches, ParallelOptionsCache.HotPath, batchIdx =>
+                for (int serialIndex = 0; serialIndex < numBatches; serialIndex++)
+                    CollectMovementAttackBatch(serialIndex);
+
+                void CollectMovementAttackBatch(int batchIdx)
                 {
                     int start = batchIdx * batchSize;
                     int end = Math.Min(start + batchSize, count);
@@ -501,7 +502,7 @@ namespace BattleSystemECS.Systems
                             store.QueueEnemyDeath(enemyId, playerId);
                         }
                     }
-                });
+                }
                 store.ResolveEnemiesKilledThisFrame();
                 tMoveAttack += sw.ElapsedTicks;
 

@@ -1,7 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
-using System.Threading;
 using BattleSystemECS.Core;
 using BattleSystemECS.Config;
 using BattleSystemECS.Components;
@@ -51,7 +49,7 @@ namespace BattleSystemECS.Systems
         // same transition in the same frame, only the first wins (CAS on FiredMask).
         private readonly List<(int enemyId, string abilityId)> _phaseAbilityEvents = new List<(int, string)>();
 
-        // 首领阶段召唤批次：与能力事件共用同一 Parallel.For 的批次独占缓冲，
+        // 首领阶段召唤批次：与能力事件共用同一 the batch collector 的批次独占缓冲，
         // path as _phaseAbilityEvents whenever a phase's (MinionTypeId, MinionCount) trigger
         // 触发后在 Update() 末尾串行提交到 IWaveSpawningPort.SpawnMinionNearPosition。
         // (which calls AddEnemy — NOT thread-safe). Each event carries the boss id, typeId,
@@ -339,7 +337,7 @@ namespace BattleSystemECS.Systems
             bool optimized = EnableCompiledDecision;
 
             const int batchSize = 256;
-            const int PARALLEL_MIN_ENEMIES = 500;
+            const int MinEnemiesForBatchedCollect = 500;
             int numBatches=Math.Max(1,(count+batchSize-1)/batchSize);
             PrepareCollectBuffers(numBatches);
             _attackEvents.Clear();
@@ -366,9 +364,9 @@ namespace BattleSystemECS.Systems
                 }
             }
 
-            if (count < PARALLEL_MIN_ENEMIES)
+            if (count < MinEnemiesForBatchedCollect)
             {
-                // Sequential — avoid Parallel.For overhead for small counts (< 2 batches)
+                // Sequential — avoid the batch collector overhead for small counts (< 2 batches)
                 EnemyAiCollectBuffer collect=_collectBuffers[0];
                 for (int i = 0; i < count; i++)
                 {
@@ -499,8 +497,8 @@ namespace BattleSystemECS.Systems
                                     store.SetEnemyAttackDamage(enemyId, store.EnemyDamage[enemyId] * dmgMult);
                                 }
                                 // Trigger phase ability — push to bag for end-of-Update serial drain.
-                                // 避免在 Parallel.For 中调用非线程安全的 IEnemyAbilityCommandPort.EnqueueAbility。
-                                // from within a Parallel.For batch (race on EnemyIsChanneling /
+                                // 避免在 the batch collector 中调用非线程安全的 IEnemyAbilityCommandPort.EnqueueAbility。
+                                // from within a the batch collector batch (race on EnemyIsChanneling /
                                 // _activeChannelers / cooldown timers). Direct 2D array read — no
                                 // per-frame string.Split (perf fix for 26% bench regression).
                                 string abId = store.EnemyPhaseAbilityIdsFlat[ph, enemyId];
@@ -555,8 +553,10 @@ namespace BattleSystemECS.Systems
             }
             else
             {
-                Parallel.For(0, numBatches, ParallelOptionsCache.HotPath,
-                    batchIdx =>
+                for (int serialIndex = 0; serialIndex < numBatches; serialIndex++)
+                    CollectEnemyBatch(serialIndex);
+
+                void CollectEnemyBatch(int batchIdx)
                 {
                     EnemyAiCollectBuffer collect=_collectBuffers[batchIdx];
                     int start = batchIdx * batchSize;
@@ -607,21 +607,10 @@ namespace BattleSystemECS.Systems
                                     if (healthFraction < threshold)
                                     {
                                         int newPhase = ph + 1;
-                                        // Round 129 Dir 2 — atomic CAS guard. Two parallel batches
-                                        // can both see the same `currentPhase`; without CAS both
-                                        // would push the event AND overwrite the phase. The CAS
-                                        // loop ensures only one batch's update sticks; on loss we
-                                        // skip the event push so subscribers see exactly one event
-                                        // per phase transition.
-                                        if (newPhase > currentPhase &&
-                                            Interlocked.CompareExchange(
-                                                ref store.EnemyBossPhase[enemyId],
-                                                newPhase, currentPhase) == currentPhase)
+                                        if (newPhase > currentPhase)
                                         {
-                                            // Round 129 Dir 2 — push phase-change event. OldPhase
-                                            // is the pre-transition value (the CAS saw this same
-                                            // value), HealthFraction is the current frame's HP
-                                            // 当前批次独占该列表，屏障后按批次顺序合并。
+                                            store.EnemyBossPhase[enemyId] = newPhase;
+                                            // Publish after collection, in batch order.
                                             collect.PhaseChanges.Add(new BossPhaseChangedEvent
                                             {
                                                 EnemyId = enemyId,
@@ -640,7 +629,7 @@ namespace BattleSystemECS.Systems
 
                         // Round 111 Direction 1 — structured phase fields (parallel path).
                         // Per-enemy independent writes to FiredMask / SpeedMult / DamageMult
-                        // are safe in Parallel.For. Ability trigger goes to the bag and is
+                        // are safe in the batch collector. Ability trigger goes to the bag and is
                         // drained serially at end of Update(). See _phaseAbilityEvents field.
                         int phaseCount = store.EnemyPhaseCount[enemyId];
                         if (phaseCount > 0)
@@ -656,69 +645,56 @@ namespace BattleSystemECS.Systems
                                 if (phThreshold <= 0f || phThreshold > 1f) continue;
                                 if (healthFraction2 < phThreshold)
                                 {
-                                    // Round 129 Dir 2 — atomic CAS guard on FiredMask. Without
-                                    // CAS, two parallel batches both reading firedMask=0 would
-                                    // both write firedMask|bit and both push the event. The CAS
-                                    // ensures exactly one batch's push + speed/damage application
-                                    // sticks; the loser skips the event and skips the multiplier
-                                    // application. firedMask may have been mutated by a sibling
-                                    // bit before the CAS returns, so we read the post-CAS value
-                                    // once for the loop's continued iteration safety.
-                                    int oldFiredMask = Interlocked.CompareExchange(
-                                        ref store.EnemyPhaseFiredMask[enemyId],
-                                        firedMask | bit, firedMask);
-                                    if (oldFiredMask == firedMask)
+                                    firedMask |= bit;
+                                    store.EnemyPhaseFiredMask[enemyId] = firedMask;
+                                    // 当前批次独占阶段变化列表；串行提交时再解析
+                                    // BossTypeName via store.GetEnemyTypeName. OldPhase is the
+                                    // 0-indexed phase being entered (the value just stored).
+                                    collect.PhaseChanges.Add(new BossPhaseChangedEvent
                                     {
-                                        // 当前批次独占阶段变化列表；串行提交时再解析
-                                        // BossTypeName via store.GetEnemyTypeName. OldPhase is the
-                                        // 0-indexed phase being entered (the value just stored).
-                                        collect.PhaseChanges.Add(new BossPhaseChangedEvent
-                                        {
-                                            EnemyId = enemyId,
-                                            BossTypeName = null, // filled in by drain (serial)
-                                            OldPhase = ph,
-                                            NewPhase = ph + 1,
-                                            HealthFraction = healthFraction2,
-                                            Turn = currentTurn,
-                                        });
-                                        float speedMult = store.EnemyPhaseSpeedMults[phIdx];
-                                        if (speedMult > 0f && speedMult != 1f)
-                                        {
-                                            float baseSpeed = store.EnemyMoveSpeedBase[enemyId];
-                                            if (baseSpeed <= 0f) baseSpeed = store.EnemyMoveSpeed[enemyId];
-                                            store.EnemyMoveSpeed[enemyId] = baseSpeed * speedMult;
-                                        }
-                                        float dmgMult = store.EnemyPhaseDamageMults[phIdx];
-                                        if (dmgMult > 0f && dmgMult != 1f)
-                                        {
-                                            store.SetEnemyAttackDamage(enemyId, store.EnemyDamage[enemyId] * dmgMult);
-                                        }
-                                        // Direct 2D array read — no per-frame string.Split (perf fix).
-                                        string abId = store.EnemyPhaseAbilityIdsFlat[ph, enemyId];
-                                        if (!string.IsNullOrEmpty(abId))
-                                        {
-                                            collect.PhaseAbilities.Add((enemyId, abId));
-                                        }
-                                        // Round 119 Dir 3 — Boss phase minion summon trigger (parallel
-                                        // path). Same semantics as the sequential path: read pre-populated
-                                        // fields, push to bag, drain serially at end of Update. Position
-                                        // is captured per-frame at the boss's CURRENT location.
-                                        int minionType = store.EnemyPhaseMinionTypeIdFlat[phIdx];
-                                        int minionCount = store.EnemyPhaseMinionCountsFlat[phIdx];
-                                        if (minionType >= 0 && minionCount > 0)
-                                        {
-                                            // Round 137 Dir 6 — capture boss element affinity for themed bonus
-                                            int bossElem = store.EnemyPhaseElementAffinityFlat[phIdx];
-                                            collect.PhaseMinions.Add((enemyId, minionType, minionCount,
-                                                store.PositionX[enemyId], store.PositionY[enemyId], bossElem));
-                                        }
-                                        firedMask = store.EnemyPhaseFiredMask[enemyId];
+                                        EnemyId = enemyId,
+                                        BossTypeName = null, // filled in by drain (serial)
+                                        OldPhase = ph,
+                                        NewPhase = ph + 1,
+                                        HealthFraction = healthFraction2,
+                                        Turn = currentTurn,
+                                    });
+                                    float speedMult = store.EnemyPhaseSpeedMults[phIdx];
+                                    if (speedMult > 0f && speedMult != 1f)
+                                    {
+                                        float baseSpeed = store.EnemyMoveSpeedBase[enemyId];
+                                        if (baseSpeed <= 0f) baseSpeed = store.EnemyMoveSpeed[enemyId];
+                                        store.EnemyMoveSpeed[enemyId] = baseSpeed * speedMult;
+                                    }
+                                    float dmgMult = store.EnemyPhaseDamageMults[phIdx];
+                                    if (dmgMult > 0f && dmgMult != 1f)
+                                    {
+                                        store.SetEnemyAttackDamage(enemyId, store.EnemyDamage[enemyId] * dmgMult);
+                                    }
+                                    // Direct 2D array read — no per-frame string.Split (perf fix).
+                                    string abId = store.EnemyPhaseAbilityIdsFlat[ph, enemyId];
+                                    if (!string.IsNullOrEmpty(abId))
+                                    {
+                                        collect.PhaseAbilities.Add((enemyId, abId));
+                                    }
+                                    // Round 119 Dir 3 — Boss phase minion summon trigger (parallel
+                                    // path). Same semantics as the sequential path: read pre-populated
+                                    // fields, push to bag, drain serially at end of Update. Position
+                                    // is captured per-frame at the boss's CURRENT location.
+                                    int minionType = store.EnemyPhaseMinionTypeIdFlat[phIdx];
+                                    int minionCount = store.EnemyPhaseMinionCountsFlat[phIdx];
+                                    if (minionType >= 0 && minionCount > 0)
+                                    {
+                                        // Round 137 Dir 6 — capture boss element affinity for themed bonus
+                                        int bossElem = store.EnemyPhaseElementAffinityFlat[phIdx];
+                                        collect.PhaseMinions.Add((enemyId, minionType, minionCount,
+                                            store.PositionX[enemyId], store.PositionY[enemyId], bossElem));
                                     }
                                 }
                             }
                         }
 
-                        // LastStand / DeathRattle — HP-threshold trigger (parallel batch path)
+                        // LastStand / DeathRattle — HP-threshold trigger (batched path)
                         if (!store.EnemyLastStandActive[enemyId] &&
                             store.EnemyLastStandHpFraction[enemyId] > 0f &&
                             enemyMaxHealth > 0f &&
@@ -737,7 +713,7 @@ namespace BattleSystemECS.Systems
 
                         CollectEnemyDecision(enemyId, cachedBt, enemyHealth, enemyMaxHealth, chargeCounter, collect, optimized);
                     }
-                });
+                }
             }
 
             MergeCollectBuffers(numBatches);
@@ -754,7 +730,7 @@ namespace BattleSystemECS.Systems
                 store.QueueEnemyDeath(death.EnemyId,death.KillerId);
             }
 
-            // 按 batch 与活跃敌人索引顺序执行，不依赖 Parallel.For 调度。
+            // 按 batch 与活跃敌人索引顺序执行，不依赖 the batch collector 调度。
             for(int i=0;i<_attackEvents.Count;i++)
             {
                 AttackEvent evt=_attackEvents[i];

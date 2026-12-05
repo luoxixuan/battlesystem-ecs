@@ -1178,6 +1178,7 @@ namespace BattleSystemECS.Core
 
         public int AddEnemy(float startX, float startY, float moveSpeed, float health, float maxHealth, float damage, int goldReward, int waveNumber, string fullName = null, float armor = 0f, float shield = 0f, float magicResist = 0f, float fireResist = 0f, float iceResist = 0f, float lightningResist = 0f, float holyResist = 0f)
         {
+            AssertOwnerThread();
             string baseTypeName = fullName;
             bool isElite = false;
             if (fullName != null)
@@ -1198,6 +1199,7 @@ namespace BattleSystemECS.Core
             float shield = 0f, float magicResist = 0f, float fireResist = 0f, float iceResist = 0f,
             float lightningResist = 0f, float holyResist = 0f)
         {
+            AssertOwnerThread();
             int entityId = CreateEntity();
 
             if (!IsValidEntity(entityId)) 
@@ -1492,8 +1494,8 @@ namespace BattleSystemECS.Core
             EnemyFactionId[entityId] = 0;
             EnemyInfightCooldown[entityId] = 0f;
 
-            // H-race fix: lock Add to match Remove in DestroyEntity which uses lock(activeIdsLock)
-            lock (activeIdsLock) { _activeEnemyIds.Add(entityId); _enemyIndexInList[entityId] = _activeEnemyIds.Count - 1; }
+            // Register on the simulation owner thread.
+            { _activeEnemyIds.Add(entityId); _enemyIndexInList[entityId] = _activeEnemyIds.Count - 1; }
             return entityId;
         }
 

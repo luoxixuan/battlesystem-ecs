@@ -3,8 +3,6 @@ using BattleSystemECS.Core.GAS;
 using BattleSystemECS.Components;
 using System;
 using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
 using Xunit;
 
 namespace BattleSystemECS.Tests.Framework
@@ -41,65 +39,44 @@ namespace BattleSystemECS.Tests.Framework
         }
 
         [Fact]
-        public async Task ConcurrentDamageFailureCannotRollbackSuccessfulLethalCommit()
+        public void DamagePublicationFailureRollsBackBeforeSuccessfulLethalRetry()
         {
-            using (var store = new ComponentStore())
-            using (var failureAtSnapshot = new ManualResetEventSlim())
-            using (var releaseFailure = new ManualResetEventSlim())
-            {
-                store.AddPlayer(0, 100f, 1f, 1f, 1);
-                int enemy = store.AddEnemy(0, 0, 1f, 10f, 10f, 1f, 1, 1);
-                var source = store.GetEntityHandle(0);
-                var target = store.GetEntityHandle(enemy);
-                int observerCalls = 0;
-                bool failureHeldCommitLock = false;
-                store.DamageResolver.EventObserver = _ => Interlocked.Increment(ref observerCalls);
-                store.DamageResolver.BeforeStateCommit = (sequence, commitLockHeld) =>
-                {
-                    if (sequence == 42L)
-                    {
-                        failureHeldCommitLock = commitLockHeld;
-                        failureAtSnapshot.Set();
-                        Assert.True(releaseFailure.Wait(TimeSpan.FromSeconds(10)));
-                        while (store.DamageResolver.Events.TryPublish(
-                            new GameplayEvent(GameplayEventType.AbilityRejected, source, target, 9001L), true)) { }
-                    }
-                    else if (commitLockHeld)
-                    {
-                        store.DamageResolver.Events.Clear();
-                    }
-                };
-                var failingRequest = new DamageRequest(source, target, 10f, DamageType.True, 42L, ownerPlayerId: 0);
-                var successfulRequest = new DamageRequest(source, target, 10f, DamageType.True, 41L, ownerPlayerId: 0);
-                Task<DamageApplyResult> failure = Task.Factory.StartNew(() => store.DamageResolver.TryApply(failingRequest),
-                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-                Assert.True(failureAtSnapshot.Wait(TimeSpan.FromSeconds(10)));
-                Task<DamageApplyResult> success = Task.Factory.StartNew(() => store.DamageResolver.TryApply(successfulRequest),
-                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-                if (failureHeldCommitLock)
-                {
-                    releaseFailure.Set();
-                    await failure.WaitAsync(TimeSpan.FromSeconds(10));
-                }
-                else
-                {
-                    await success.WaitAsync(TimeSpan.FromSeconds(10));
-                    releaseFailure.Set();
-                }
+            using var store = new ComponentStore();
+            store.AddPlayer(0, 100f, 1f, 1f, 1);
+            int enemy = store.AddEnemy(0, 0, 1f, 10f, 10f, 1f, 1, 1);
+            var source = store.GetEntityHandle(0);
+            var target = store.GetEntityHandle(enemy);
+            store.BindOwnerThread();
 
-                var failedResult = await failure.WaitAsync(TimeSpan.FromSeconds(10));
-                var successResult = await success.WaitAsync(TimeSpan.FromSeconds(10));
-                Assert.False(failedResult.Accepted);
-                Assert.Equal(DamageRejectionReason.RequestQueueOverflow, failedResult.Reason);
-                Assert.True(successResult.Accepted);
-                Assert.True(successResult.DeathQueued);
+            int observerCalls = 0;
+            store.DamageResolver.EventObserver = _ => observerCalls++;
+            var events = store.DamageResolver.Events;
+            events.BeforeBatchPublish = () =>
+            {
+                events.BeforeBatchPublish = null;
+                // Fail after applying damage, not at initial request validation.
                 Assert.Equal(0f, store.EnemyHealth[enemy]);
-                Assert.True(store.IsEnemyPendingDeath(enemy));
-                Assert.Equal(1, store.DeathEnqueueCount);
-                Assert.Equal(1, observerCalls);
-                Assert.Single(Enumerable.Range(0, store.DamageResolver.Events.Count),
-                    i => store.DamageResolver.Events.Get(i).Type == GameplayEventType.DeathQueued);
-            }
+                var filler = new GameplayEvent(GameplayEventType.AbilityRejected, source, target, 9001L);
+                while (events.TryPublish(filler, true)) { }
+            };
+
+            var failed = store.DamageResolver.TryApply(new DamageRequest(source, target, 10f, DamageType.True, 42L, ownerPlayerId: 0));
+            Assert.False(failed.Accepted);
+            Assert.Equal(DamageRejectionReason.RequestQueueOverflow, failed.Reason);
+            Assert.Equal(10f, store.EnemyHealth[enemy]);
+            Assert.False(store.IsEnemyPendingDeath(enemy));
+            Assert.Equal(0, store.DeathEnqueueCount);
+            Assert.Equal(0, observerCalls);
+
+            events.Clear();
+            var success = store.DamageResolver.TryApply(new DamageRequest(source, target, 10f, DamageType.True, 41L, ownerPlayerId: 0));
+            Assert.True(success.Accepted);
+            Assert.True(success.DeathQueued);
+            Assert.Equal(0f, store.EnemyHealth[enemy]);
+            Assert.True(store.IsEnemyPendingDeath(enemy));
+            Assert.Equal(1, store.DeathEnqueueCount);
+            Assert.Equal(1, observerCalls);
+            Assert.Single(Enumerable.Range(0, events.Count), i => events.Get(i).Type == GameplayEventType.DeathQueued);
         }
 
         [Fact]
@@ -128,7 +105,7 @@ namespace BattleSystemECS.Tests.Framework
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public void DeathRewardsKeepFactOrderingClampsAndLeaveCallbacksOutsideLock(bool queue101Before102)
+        public void DeathRewardsKeepFactOrderingClampsAndAllowOwnerThreadCallbackReentry(bool queue101Before102)
         {
             using var store = new ComponentStore { WaveGoldDecayRate = 0f };
             const int player = 0;
@@ -159,7 +136,7 @@ namespace BattleSystemECS.Tests.Framework
             // The current same-producer bag drains in reverse enqueue order.
             float expectedBaseGold = queue101Before102 ? 7f : 10f;
             int callbackCount = 0;
-            Task<float>? reentrantResource = null;
+            store.BindOwnerThread();
             store.OnEnemyKilled += (enemy, _) =>
             {
                 callbackCount++;
@@ -169,12 +146,7 @@ namespace BattleSystemECS.Tests.Framework
 
                 Assert.Equal(expectedBaseGold, store.PlayerGold[player]);
                 Assert.Equal(0, store.ResourceResolver.Events.Count);
-                // Another thread must be able to enter ResourceResolver while this callback executes.
-                // Waiting also makes the reentrant fact publication order deterministic.
-                reentrantResource = Task.Factory.StartNew(() => store.ResourceResolver.ApplyLifecycleGold(player, 2f, source, 200L, player),
-                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-                Assert.True(SpinWait.SpinUntil(() => reentrantResource.IsCompleted, TimeSpan.FromSeconds(5)));
-                Assert.Equal(2f, reentrantResource.GetAwaiter().GetResult());
+                Assert.Equal(2f, store.ResourceResolver.ApplyLifecycleGold(player, 2f, source, 200L, player));
             };
 
             store.ResolveEnemiesKilledThisFrame();

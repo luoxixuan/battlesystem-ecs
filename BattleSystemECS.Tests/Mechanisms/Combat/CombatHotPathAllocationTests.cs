@@ -1,8 +1,6 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
-using System.Threading;
 using BattleSystemECS.Core;
 using BattleSystemECS.Systems;
 using BattleSystemECS.Tests.Infrastructure;
@@ -55,24 +53,12 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
         }
 
         [Fact]
-        public void TowerKillDrain_UsesOldBagOrderAcrossProducersAndParksCallbackEnqueues()
+        public void TowerKillDrain_PreservesLifoAndParksCallbackEnqueues()
         {
             const int delayed = 99;
-            var oldBag = new ConcurrentBag<(int, int, int)>();
-            void Produce(int start)
-            {
-                for (int i = start; i < start + 3; i++)
-                {
-                    Store.QueueTowerKill(i, 0, 8);
-                    oldBag.Add((i, 0, 8));
-                }
-            }
-            var first = new Thread(() => Produce(10));
-            var second = new Thread(() => Produce(20));
-            first.Start();
-            first.Join();
-            second.Start();
-            second.Join();
+            Store.BindOwnerThread();
+            for (int i = 10; i < 13; i++) Store.QueueTowerKill(i, 0, 8);
+            for (int i = 20; i < 23; i++) Store.QueueTowerKill(i, 0, 8);
 
             var delivered = new List<(int, int, int)>();
             Store.OnTowerKill += (enemy, player, tower) =>
@@ -82,7 +68,7 @@ namespace BattleSystemECS.Tests.Mechanisms.Combat
             };
             var drain = Bind<Action>(Store, "ResolveTowerKillsThisFrame");
             drain();
-            Assert.Equal(oldBag.ToArray(), delivered.ToArray());
+            Assert.Equal(new[] { (22, 0, 8), (21, 0, 8), (20, 0, 8), (12, 0, 8), (11, 0, 8), (10, 0, 8) }, delivered.ToArray());
             drain();
             Assert.Equal((delayed, 0, 8), delivered[delivered.Count - 1]);
             Assert.Equal(7, delivered.Count);

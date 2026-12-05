@@ -1,6 +1,5 @@
 #nullable enable
 using System;
-using System.Threading.Tasks;
 using BattleSystemECS.Core;
 using BattleSystemECS.Components;
 using BattleSystemECS.Core.GAS;
@@ -128,7 +127,10 @@ namespace BattleSystemECS.Systems
             Array.Clear(_hasAttackByHero,0,_hasAttackByHero.Length);
             
             // Iterate all potential hero slots
-            Parallel.For(0, ComponentStore.MAX_HEROES, ParallelOptionsCache.HotPath, i =>
+            for (int serialIndex = 0; serialIndex < ComponentStore.MAX_HEROES; serialIndex++)
+                CollectHeroSlot(serialIndex);
+
+            void CollectHeroSlot(int i)
             {
                 if (!store.HeroIsDeployed[i]) return;
                 
@@ -181,7 +183,7 @@ namespace BattleSystemECS.Systems
                 _damageByHero[i] = (int)damage;
                 _targetByHero[i] = bestTarget;
                 _hasAttackByHero[i] = true;
-            });
+            }
         }
 
         /// <summary>

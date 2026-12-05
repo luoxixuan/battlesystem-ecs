@@ -1075,6 +1075,7 @@ namespace BattleSystemECS.Core
         /// </summary>
         public void AddTower(int entityId, TowerType type, float damage, int range, float speed, int level, float cost, string upgradePathId, float stunChance, float slowAmount, float slowDuration, DamageType damageType = DamageType.Physical, float turnRate = 0f)
         {
+            AssertOwnerThread();
             if (!IsValidEntity(entityId)) return;
             TowerType[entityId] = type;
             TowerAttackDamage[entityId] = damage;
@@ -1395,8 +1396,8 @@ namespace BattleSystemECS.Core
             TowerCurrentHp[entityId] = 0f;
             TowerMaxHp[entityId] = 0f;
             TowerSapperSlowMult[entityId] = 0f;
-            // M-race fix: lock Add to match Remove in DestroyEntity which uses lock(activeIdsLock)
-            lock (activeIdsLock) { _activeTowerIds.Add(entityId); _towerIndexInList[entityId] = _activeTowerIds.Count - 1; }
+            // Register on the simulation owner thread.
+            { _activeTowerIds.Add(entityId); _towerIndexInList[entityId] = _activeTowerIds.Count - 1; }
             // Round 103 — Buff Share: notify per-system caches that a fresh tower occupies
             // this entityId. If the slot was recycled from a destroyed tower that previously
             // had its base speed cached, that cache entry must be dropped (otherwise the new
@@ -1682,7 +1683,7 @@ namespace BattleSystemECS.Core
             TowerCurrentHp[entityId] = 0f;
             TowerMaxHp[entityId] = 0f;
             TowerSapperSlowMult[entityId] = 0f;
-            lock (activeIdsLock) { RemoveTowerFromList(entityId); }
+            { RemoveTowerFromList(entityId); }
             // Round 103 — Buff Share: drop any cached base-speed entry for the removed tower
             // (Claude bug scan fix #2: stale cache on ID reuse).
             RaiseTowerEntityInvalidated(entityId);

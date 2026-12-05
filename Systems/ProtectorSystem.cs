@@ -1,7 +1,6 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
 using BattleSystemECS.Core;
 
 namespace BattleSystemECS.Systems
@@ -66,7 +65,10 @@ namespace BattleSystemECS.Systems
             PrepareCollectBuffers(batchCount);
             _collectBufferCount=batchCount;
 
-            Parallel.For(0, batchCount, ParallelOptionsCache.HotPath, batchIndex =>
+            for (int serialIndex = 0; serialIndex < batchCount; serialIndex++)
+                CollectProtectorBatch(serialIndex);
+
+            void CollectProtectorBatch(int batchIndex)
             {
                 ProtectorCollectBuffer collect=_collectBuffers[batchIndex];
                 int start=batchIndex*batchSize;
@@ -137,7 +139,7 @@ namespace BattleSystemECS.Systems
                     protectedCount++;
                 }
                 }
-            });
+            }
         }
 
         /// <summary>

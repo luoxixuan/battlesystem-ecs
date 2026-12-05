@@ -1,6 +1,5 @@
 #nullable enable
 using System;
-using System.Threading.Tasks;
 using BattleSystemECS.Core;
 using BattleSystemECS.Config;
 using BattleSystemECS.Components;
@@ -98,7 +97,10 @@ namespace BattleSystemECS.Systems
             // Bonuses are pre-cached in tower fields at placement time — no recalculation here.
             // This Update() call exists for the case where towers are placed mid-wave
             // (rare, but possible via relocate). For the normal case bonuses are set at placement.
-            Parallel.For(0, count, ParallelOptionsCache.HotPath, i =>
+            for (int serialIndex = 0; serialIndex < count; serialIndex++)
+                UpdateHotZoneTower(serialIndex);
+
+            void UpdateHotZoneTower(int i)
             {
                 int towerId = activeTowerIds[i];
                 if (!store.TowerActive[towerId]) return;
@@ -143,7 +145,7 @@ namespace BattleSystemECS.Systems
                     store.TowerHotZoneRangeBonus[towerId] = 0f;
                     store.TowerHotZoneSpeedBonus[towerId] = 0f;
                 }
-            });
+            }
         }
 
         /// <summary>

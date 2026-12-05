@@ -1,6 +1,5 @@
 #nullable enable
 using System;
-using System.Threading.Tasks;
 using BattleSystemECS.Core;
 
 namespace BattleSystemECS.Systems
@@ -82,7 +81,10 @@ namespace BattleSystemECS.Systems
                 return;
 
             // Parallel pull application — read-heavy, minimal branching
-            Parallel.For(0, count, ParallelOptionsCache.HotPath, i =>
+            for (int serialIndex = 0; serialIndex < count; serialIndex++)
+                UpdatePullSlot(serialIndex);
+
+            void UpdatePullSlot(int i)
             {
                 int enemyId = activeEnemies[i];
                 if (!store.EnemyActive[enemyId])
@@ -121,7 +123,7 @@ namespace BattleSystemECS.Systems
                     store.EnemyMoveDirX[enemyId] = pullX / len;
                     store.EnemyMoveDirY[enemyId] = pullY / len;
                 }
-            });
+            }
         }
 
         /// <summary>

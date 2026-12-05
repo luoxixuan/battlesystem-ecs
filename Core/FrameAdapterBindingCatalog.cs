@@ -358,7 +358,7 @@ namespace BattleSystemECS.Core
             "effect.commit" => "FrameScheduler.GraphCommitQueuedEffects+GameplayEffectRuntime.CommitQueuedEffects",
             "post-death.effect.commit" => "FrameScheduler.GraphCommitQueuedEffects+GameplayEffectRuntime.CommitQueuedEffects",
             "frame.begin" => "FrameScheduler.GraphBeginFrame+ComponentStore.BeginFrame+ComponentStore.SetTurnCCFlags",
-            "frame.input.publish" => "FrameScheduler.GraphPublishPersistentFrameState+Thread.MemoryBarrier+FrameSystemGraph.PersistentFrameState",
+            "frame.input.publish" => "FrameScheduler.GraphPublishPersistentFrameState+FrameSystemGraph.PersistentFrameState",
             "frame.blinker.update" => "FrameScheduler.GraphTickBlinker+PathfindingSystem.GetPathWaypointCount",
             "attribute.aggregate" => "FrameScheduler.GraphAggregateAttributes+ComponentStore.SyncComputedAttributeBases+AttributeAggregator.AggregateDirty",
             "pregame.random-event.update" => "RandomEventSystem.Update+RandomEventSystem.ApplyEvent+RandomEventSystem.QueueCallback",

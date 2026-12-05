@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Threading;
 using BattleSystemECS.Core;
 using BattleSystemECS.Components;
 
@@ -36,46 +35,43 @@ namespace BattleSystemECS.Core.GAS
         public const int EventCapacity = MaxPendingRequests * MaxEventsPerRequest + ReservedCriticalEvents;
         private readonly ComponentStore _store;
         private ResourceRejectionReason _lastRejectionReason;
-        public ResourceRejectionReason LastRejectionReason { get { lock (_diagnosticsLock) return _lastRejectionReason; } }
+        public ResourceRejectionReason LastRejectionReason => _lastRejectionReason;
         private int _rejectedCount, _requestOverflowCount, _unconsumedRequestCount, _eventPublicationFailed, _eventPublicationFailureCount;
         private int _staleHandleRejectedCount, _peakPendingRequestCount;
         private readonly int[] _rejectionsByReason = new int[Enum.GetValues(typeof(ResourceRejectionReason)).Length];
-        private readonly object _diagnosticsLock = new object();
-        public int RejectedCount => Volatile.Read(ref _rejectedCount);
-        public int StaleHandleRejectedCount => Volatile.Read(ref _staleHandleRejectedCount);
+        public int RejectedCount => _rejectedCount;
+        public int StaleHandleRejectedCount => _staleHandleRejectedCount;
         public int GetRejectionCount(ResourceRejectionReason reason)
         {
             int index = (int)reason;
             return (uint)index < (uint)_rejectionsByReason.Length
-                ? Volatile.Read(ref _rejectionsByReason[index])
+                ? _rejectionsByReason[index]
                 : 0;
         }
         public GameplayEventQueue Events { get; } = new GameplayEventQueue(EventCapacity, ReservedCriticalEvents);
+        // The hook observes the owner-thread commit section (legacy second flag remains true).
         internal Action<long, bool> BeforeStateCommit { get; set; }
         public int EventOverflowCount => Events.OverflowCount;
         public CommandRejection LastEventRejection => Events.LastRejection;
-        public bool LastEventPublicationFailed => Volatile.Read(ref _eventPublicationFailed) != 0;
-        public int EventPublicationFailures => Volatile.Read(ref _eventPublicationFailureCount);
+        public bool LastEventPublicationFailed => _eventPublicationFailed != 0;
+        public int EventPublicationFailures => _eventPublicationFailureCount;
         private bool _deferred;
         private bool _isCommitting;
-        // 与 DamageResolver 共用 store 级提交锁；提交区内保持状态与关键事实原子一致。
-        private readonly object _eventCommitLock;
-        private readonly object _pendingLock = new object();
         private readonly List<ResourceRequest> _pending = new List<ResourceRequest>(256);
-        public int PendingRequestCount { get { lock (_pendingLock) return _pending.Count; } }
-        public int PeakPendingRequestCount => Volatile.Read(ref _peakPendingRequestCount);
-        public int RequestOverflowCount => Volatile.Read(ref _requestOverflowCount);
-        public int UnconsumedRequestCount => Volatile.Read(ref _unconsumedRequestCount);
+        public int PendingRequestCount => _pending.Count;
+        public int PeakPendingRequestCount => _peakPendingRequestCount;
+        public int RequestOverflowCount => _requestOverflowCount;
+        public int UnconsumedRequestCount => _unconsumedRequestCount;
         public ResourceResolver(ComponentStore store)
         {
             _store = store ?? throw new ArgumentNullException(nameof(store));
-            _eventCommitLock = store.GameplayCommitLock;
+            Events.AttachOwner(_store);
         }
         internal bool CanAccept(int requestCount, int criticalEventCount)
         {
             if (requestCount < 0 || criticalEventCount < 0 || !Events.CanPublish(criticalEventCount, true)) return false;
             if (!_deferred) return true;
-            lock (_pendingLock) return _pending.Count <= MaxPendingRequests - requestCount;
+            return _pending.Count <= MaxPendingRequests - requestCount;
         }
 
         internal bool CanApplyPlayerDamage(PlayerDamageRequest request)
@@ -91,44 +87,43 @@ namespace BattleSystemECS.Core.GAS
 
         internal ResourceApplyResult TryApply(PlayerDamageRequest request)
         {
-            lock (_eventCommitLock)
+            _store.AssertOwnerThread();
+            if (!CanApplyPlayerDamage(request))
             {
-                if (!CanApplyPlayerDamage(request))
-                {
-                    RecordRejection(ResourceRejectionReason.InvalidTarget);
-                    return new ResourceApplyResult(false, 0f, ResourceRejectionReason.InvalidTarget);
-                }
-                int playerId = request.Target.Index;
-                float beforeHealth = _store.PlayerCurrentHealth[playerId];
-                float beforeShield = _store.PlayerShield[playerId];
-                float beforeManaShield = _store.PlayerManaShield[playerId];
-                bool beforeManaShieldTriggered = _store.PlayerManaShieldTriggered[playerId];
-                int beforeReincarnationCharges = _store.PlayerReincarnationCharges[playerId];
-                bool beforeHasReincarnated = _store.PlayerHasReincarnated[playerId];
-                _store.DecreasePlayerHealth(playerId, request.RawAmount);
-                float applied = Math.Max(0f, beforeHealth - _store.PlayerCurrentHealth[playerId]) +
-                                Math.Max(0f, beforeShield - _store.PlayerShield[playerId]);
-                var damage = new GameplayEvent(GameplayEventType.DamageApplied, request.Source, request.Target,
-                    request.Sequence, ownerPlayerId: request.OwnerPlayerId);
-                bool lethal = _store.PlayerCurrentHealth[playerId] <= 0f;
-                bool published = lethal
-                    ? Events.TryPublishBatch(damage, new GameplayEvent(GameplayEventType.DeathQueued,
-                        request.Source, request.Target, request.Sequence, ownerPlayerId: request.OwnerPlayerId), true)
-                    : Events.TryPublishBatch(damage, true);
-                if (published) return new ResourceApplyResult(true, applied, ResourceRejectionReason.None);
-                _store.PlayerCurrentHealth[playerId] = beforeHealth;
-                _store.PlayerShield[playerId] = beforeShield;
-                _store.PlayerManaShield[playerId] = beforeManaShield;
-                _store.PlayerManaShieldTriggered[playerId] = beforeManaShieldTriggered;
-                _store.PlayerReincarnationCharges[playerId] = beforeReincarnationCharges;
-                _store.PlayerHasReincarnated[playerId] = beforeHasReincarnated;
-                RecordRejection(ResourceRejectionReason.RequestQueueOverflow);
-                return new ResourceApplyResult(false, 0f, ResourceRejectionReason.RequestQueueOverflow);
+                RecordRejection(ResourceRejectionReason.InvalidTarget);
+                return new ResourceApplyResult(false, 0f, ResourceRejectionReason.InvalidTarget);
             }
+            int playerId = request.Target.Index;
+            float beforeHealth = _store.PlayerCurrentHealth[playerId];
+            float beforeShield = _store.PlayerShield[playerId];
+            float beforeManaShield = _store.PlayerManaShield[playerId];
+            bool beforeManaShieldTriggered = _store.PlayerManaShieldTriggered[playerId];
+            int beforeReincarnationCharges = _store.PlayerReincarnationCharges[playerId];
+            bool beforeHasReincarnated = _store.PlayerHasReincarnated[playerId];
+            _store.DecreasePlayerHealth(playerId, request.RawAmount);
+            float applied = Math.Max(0f, beforeHealth - _store.PlayerCurrentHealth[playerId]) +
+                            Math.Max(0f, beforeShield - _store.PlayerShield[playerId]);
+            var damage = new GameplayEvent(GameplayEventType.DamageApplied, request.Source, request.Target,
+                request.Sequence, ownerPlayerId: request.OwnerPlayerId);
+            bool lethal = _store.PlayerCurrentHealth[playerId] <= 0f;
+            bool published = lethal
+                ? Events.TryPublishBatch(damage, new GameplayEvent(GameplayEventType.DeathQueued,
+                    request.Source, request.Target, request.Sequence, ownerPlayerId: request.OwnerPlayerId), true)
+                : Events.TryPublishBatch(damage, true);
+            if (published) return new ResourceApplyResult(true, applied, ResourceRejectionReason.None);
+            _store.PlayerCurrentHealth[playerId] = beforeHealth;
+            _store.PlayerShield[playerId] = beforeShield;
+            _store.PlayerManaShield[playerId] = beforeManaShield;
+            _store.PlayerManaShieldTriggered[playerId] = beforeManaShieldTriggered;
+            _store.PlayerReincarnationCharges[playerId] = beforeReincarnationCharges;
+            _store.PlayerHasReincarnated[playerId] = beforeHasReincarnated;
+            RecordRejection(ResourceRejectionReason.RequestQueueOverflow);
+            return new ResourceApplyResult(false, 0f, ResourceRejectionReason.RequestQueueOverflow);
         }
 
         internal ResourceApplyResult TryApply(ShieldRequest request, int ownerPlayerId)
         {
+            _store.AssertOwnerThread();
             ResourceApplyResult RejectShield(ResourceRejectionReason reason)
             {
                 RecordRejection(reason);
@@ -141,27 +136,25 @@ namespace BattleSystemECS.Core.GAS
                 float.IsNaN(request.Amount) || float.IsInfinity(request.Amount) ||
                 float.IsNaN(request.Duration) || float.IsInfinity(request.Duration) || request.Clock != ClockId.Combat)
                 return RejectShield(ResourceRejectionReason.InvalidValue);
-            lock (_eventCommitLock)
-            {
-                if (!_store.TryResolve(request.Source, out _, out _) ||
-                    !_store.TryResolve(request.Target, out int targetId, out _) ||
-                    (uint)targetId >= ComponentStore.MAX_PLAYERS || !_store.PositionActive[targetId])
-                    return RejectShield(ResourceRejectionReason.InvalidTarget);
-                float before = _store.PlayerShield[targetId];
-                float beforeDuration = _store.PlayerShieldDuration[targetId];
-                _store.PlayerShield[targetId] = Math.Max(0f, before + request.Amount);
-                if (request.Duration > beforeDuration) _store.PlayerShieldDuration[targetId] = request.Duration;
-                if (Events.TryPublishBatch(new GameplayEvent(GameplayEventType.ShieldChanged, request.Source, request.Target,
-                    request.Sequence, ownerPlayerId: ownerPlayerId), true))
-                    return new ResourceApplyResult(true, _store.PlayerShield[targetId] - before, ResourceRejectionReason.None);
-                _store.PlayerShield[targetId] = before;
-                _store.PlayerShieldDuration[targetId] = beforeDuration;
-                return RejectShield(ResourceRejectionReason.RequestQueueOverflow);
-            }
+            if (!_store.TryResolve(request.Source, out _, out _) ||
+                !_store.TryResolve(request.Target, out int targetId, out _) ||
+                (uint)targetId >= ComponentStore.MAX_PLAYERS || !_store.PositionActive[targetId])
+                return RejectShield(ResourceRejectionReason.InvalidTarget);
+            float before = _store.PlayerShield[targetId];
+            float beforeDuration = _store.PlayerShieldDuration[targetId];
+            _store.PlayerShield[targetId] = Math.Max(0f, before + request.Amount);
+            if (request.Duration > beforeDuration) _store.PlayerShieldDuration[targetId] = request.Duration;
+            if (Events.TryPublishBatch(new GameplayEvent(GameplayEventType.ShieldChanged, request.Source, request.Target,
+                request.Sequence, ownerPlayerId: ownerPlayerId), true))
+                return new ResourceApplyResult(true, _store.PlayerShield[targetId] - before, ResourceRejectionReason.None);
+            _store.PlayerShield[targetId] = before;
+            _store.PlayerShieldDuration[targetId] = beforeDuration;
+            return RejectShield(ResourceRejectionReason.RequestQueueOverflow);
         }
 
         internal void TickTimedShields(float deltaTime, ClockId clock)
         {
+            _store.AssertOwnerThread();
             if (clock != ClockId.Combat || deltaTime <= 0f) return;
             for (int playerId = 0; playerId < ComponentStore.MAX_PLAYERS; playerId++)
             {
@@ -170,101 +163,94 @@ namespace BattleSystemECS.Core.GAS
                 remaining -= deltaTime;
                 if (remaining > 0f) { _store.PlayerShieldDuration[playerId] = remaining; continue; }
                 var handle = _store.GetEntityHandle(playerId);
-                lock (_eventCommitLock)
+                float beforeShield = _store.PlayerShield[playerId];
+                float beforeDuration = _store.PlayerShieldDuration[playerId];
+                if (beforeShield > 0f && handle.IsValid && !Events.CanPublish(1, true))
                 {
-                    float beforeShield = _store.PlayerShield[playerId];
-                    float beforeDuration = _store.PlayerShieldDuration[playerId];
-                    if (beforeShield > 0f && handle.IsValid && !Events.CanPublish(1, true))
-                    {
-                        RecordRejection(ResourceRejectionReason.RequestQueueOverflow);
-                        continue;
-                    }
-                    _store.PlayerShieldDuration[playerId] = 0f;
-                    if (beforeShield <= 0f) continue;
-                    _store.PlayerShield[playerId] = 0f;
-                    if (handle.IsValid && !PublishResourceFact(new GameplayEvent(GameplayEventType.ShieldChanged, handle, handle,
-                        _store.AllocateGameplaySequence(playerId), ownerPlayerId: playerId)))
-                    {
-                        _store.PlayerShield[playerId] = beforeShield;
-                        _store.PlayerShieldDuration[playerId] = beforeDuration;
-                    }
+                    RecordRejection(ResourceRejectionReason.RequestQueueOverflow);
+                    continue;
+                }
+                _store.PlayerShieldDuration[playerId] = 0f;
+                if (beforeShield <= 0f) continue;
+                _store.PlayerShield[playerId] = 0f;
+                if (handle.IsValid && !PublishResourceFact(new GameplayEvent(GameplayEventType.ShieldChanged, handle, handle,
+                    _store.AllocateGameplaySequence(playerId), ownerPlayerId: playerId)))
+                {
+                    _store.PlayerShield[playerId] = beforeShield;
+                    _store.PlayerShieldDuration[playerId] = beforeDuration;
                 }
             }
         }
         /// <summary>提交独立的治疗请求；治疗不是通用资源写入。</summary>
         public ResourceApplyResult TryApply(HealRequest request)
         {
+            _store.AssertOwnerThread();
             if (request.RawAmount <= 0f || float.IsNaN(request.RawAmount) || float.IsInfinity(request.RawAmount))
             { RecordRejection(ResourceRejectionReason.InvalidValue); return new ResourceApplyResult(false, 0f, ResourceRejectionReason.InvalidValue); }
             return TryApply(request.AllowMissingSource
                 ? ResourceRequest.ForPersistentEffect(request.Source, request.Target, new AttributeKey(3), request.RawAmount, request.Sequence, request.OwnerPlayerId)
                 : new ResourceRequest(request.Source, request.Target, new AttributeKey(3), request.RawAmount, request.Sequence, request.OwnerPlayerId));
         }
-        private void SetRejection(ResourceRejectionReason reason) { lock (_diagnosticsLock) _lastRejectionReason = reason; }
+        private void SetRejection(ResourceRejectionReason reason) { _lastRejectionReason = reason; }
         private void RecordRejection(ResourceRejectionReason reason, int count = 1,
             HandleResolveFailure handleFailure = HandleResolveFailure.None)
         {
             if (count <= 0 || reason == ResourceRejectionReason.None) return;
-            Interlocked.Add(ref _rejectedCount, count);
-            Interlocked.Add(ref _rejectionsByReason[(int)reason], count);
+            _rejectedCount += count;
+            _rejectionsByReason[(int)reason] += count;
             if (handleFailure == HandleResolveFailure.StaleGeneration)
-                Interlocked.Add(ref _staleHandleRejectedCount, count);
+                _staleHandleRejectedCount += count;
             SetRejection(reason);
         }
-        internal void BeginFrame() { SetRejection(ResourceRejectionReason.None); Volatile.Write(ref _eventPublicationFailed, 0); lock (_pendingLock) { if (_pending.Count != 0) { Interlocked.Add(ref _unconsumedRequestCount, _pending.Count); RecordRejection(ResourceRejectionReason.UnconsumedRequests, _pending.Count); _pending.Clear(); } } }
-        internal void EnableDeferred(bool value) { _deferred = value; }
+        internal void BeginFrame() { _store.AssertOwnerThread(); SetRejection(ResourceRejectionReason.None); _eventPublicationFailed = 0; if (_pending.Count != 0) { _unconsumedRequestCount += _pending.Count; RecordRejection(ResourceRejectionReason.UnconsumedRequests, _pending.Count); _pending.Clear(); } }
+        internal void EnableDeferred(bool value) { _store.AssertOwnerThread(); _deferred = value; }
         internal void RejectPendingEnemyDamage()
         {
-            lock (_pendingLock)
+            _store.AssertOwnerThread();
+            int write = 0;
+            for (int i = 0; i < _pending.Count; i++)
             {
-                int write = 0;
-                for (int i = 0; i < _pending.Count; i++)
-                {
-                    var request = _pending[i];
-                    int target;
-                    bool enemyDamage = request.Resource.Value == 3 && request.Delta < 0f && _store.TryResolve(request.Target, out target, out _) && _store.EnemyActive[target];
-                    if (enemyDamage) { Interlocked.Increment(ref _unconsumedRequestCount); RecordRejection(ResourceRejectionReason.UnsupportedOperation); }
-                    else _pending[write++] = request;
-                }
-                if (write < _pending.Count) _pending.RemoveRange(write, _pending.Count - write);
+                var request = _pending[i];
+                int target;
+                bool enemyDamage = request.Resource.Value == 3 && request.Delta < 0f && _store.TryResolve(request.Target, out target, out _) && _store.EnemyActive[target];
+                if (enemyDamage) { _unconsumedRequestCount++; RecordRejection(ResourceRejectionReason.UnsupportedOperation); }
+                else _pending[write++] = request;
             }
+            if (write < _pending.Count) _pending.RemoveRange(write, _pending.Count - write);
         }
         internal void RejectAllPending()
         {
-            lock (_pendingLock)
-            {
-                int count = _pending.Count;
-                if (count == 0) return;
-                Interlocked.Add(ref _unconsumedRequestCount, count);
-                RecordRejection(ResourceRejectionReason.UnsupportedOperation, count);
-                _pending.Clear();
-            }
+            _store.AssertOwnerThread();
+            int count = _pending.Count;
+            if (count == 0) return;
+            _unconsumedRequestCount += count;
+            RecordRejection(ResourceRejectionReason.UnsupportedOperation, count);
+            _pending.Clear();
         }
         internal void CommitBoundary(DamageCommitBoundary boundary)
         {
+            _store.AssertOwnerThread();
             if (_isCommitting) return;
-            lock (_pendingLock)
+            if (_pending.Count == 0) return;
+            int write = 0;
+            var batch = new List<ResourceRequest>();
+            for (int i = 0; i < _pending.Count; i++)
             {
-                if (_pending.Count == 0) return;
-                int write = 0;
-                var batch = new List<ResourceRequest>();
-                for (int i = 0; i < _pending.Count; i++)
-                {
-                    if (_pending[i].CommitBoundary == boundary) batch.Add(_pending[i]);
-                    else _pending[write++] = _pending[i];
-                }
-                if (write < _pending.Count) _pending.RemoveRange(write, _pending.Count - write);
-                batch.Sort((left, right) => { int c = left.Sequence.CompareTo(right.Sequence); return c != 0 ? c : left.Target.Index.CompareTo(right.Target.Index); });
-                _isCommitting = true;
-                try { for (int i = 0; i < batch.Count; i++) TryApply(batch[i], allowDeferred: false); }
-                finally { _isCommitting = false; }
+                if (_pending[i].CommitBoundary == boundary) batch.Add(_pending[i]);
+                else _pending[write++] = _pending[i];
             }
+            if (write < _pending.Count) _pending.RemoveRange(write, _pending.Count - write);
+            batch.Sort((left, right) => { int c = left.Sequence.CompareTo(right.Sequence); return c != 0 ? c : left.Target.Index.CompareTo(right.Target.Index); });
+            _isCommitting = true;
+            try { for (int i = 0; i < batch.Count; i++) TryApply(batch[i], allowDeferred: false); }
+            finally { _isCommitting = false; }
         }
         public ResourceApplyResult TryApply(ResourceRequest request) => TryApply(request, allowDeferred: true);
         /// <summary>Spend 与能力退款：跳过 deferred pending，当场改资源列并发布事实。</summary>
         internal ResourceApplyResult TryApplyImmediate(ResourceRequest request) => TryApply(request, allowDeferred: false);
         private ResourceApplyResult TryApply(ResourceRequest request, bool allowDeferred)
         {
+            _store.AssertOwnerThread();
             ResourceApplyResult Reject(ResourceApplyResult result,
                 HandleResolveFailure handleFailure = HandleResolveFailure.None)
             {
@@ -292,30 +278,22 @@ namespace BattleSystemECS.Core.GAS
             // Spend 与能力退款必须当场原子改资源，不能进 deferred pending。
             if (_deferred && allowDeferred && request.Operation != ResourceOperation.Spend)
             {
-                lock (_eventCommitLock)
-                {
-                    ResourceApplyResult validation = ValidateLiveResourceRequest(request, kind, out _, out _, out _);
-                    if (!validation.Accepted) return validation;
-                }
-                lock (_pendingLock)
-                {
-                    if (_pending.Count >= MaxPendingRequests) { Interlocked.Increment(ref _requestOverflowCount); return Reject(new ResourceApplyResult(false, 0f, ResourceRejectionReason.RequestQueueOverflow)); }
-                    _pending.Add(request);
-                    if (_pending.Count > _peakPendingRequestCount)
-                        Volatile.Write(ref _peakPendingRequestCount, _pending.Count);
-                }
+                ResourceApplyResult deferredValidation = ValidateLiveResourceRequest(request, kind, out _, out _, out _);
+                if (!deferredValidation.Accepted) return deferredValidation;
+                if (_pending.Count >= MaxPendingRequests) { _requestOverflowCount++; return Reject(new ResourceApplyResult(false, 0f, ResourceRejectionReason.RequestQueueOverflow)); }
+                _pending.Add(request);
+                if (_pending.Count > _peakPendingRequestCount)
+                    _peakPendingRequestCount = _pending.Count;
                 return new ResourceApplyResult(true, 0f, ResourceRejectionReason.None, deferred: true);
             }
             int targetId;
             bool isPlayer;
             bool isEnemy;
             int requiredEvents;
-            lock (_eventCommitLock)
-            {
             ResourceApplyResult validation = ValidateLiveResourceRequest(request, kind, out targetId, out isPlayer, out isEnemy);
             if (!validation.Accepted) return validation;
             requiredEvents = isEnemy && kind == ResourceKind.CurrentHealth && request.Delta < 0f ? 2 : 1;
-            BeforeStateCommit?.Invoke(request.Sequence, Monitor.IsEntered(_eventCommitLock));
+            BeforeStateCommit?.Invoke(request.Sequence, false);
             if (!Events.CanPublish(requiredEvents, true))
                 return Reject(new ResourceApplyResult(false, 0f, ResourceRejectionReason.RequestQueueOverflow));
             float oldGold = isPlayer ? _store.PlayerGold[targetId] : 0f;
@@ -372,7 +350,6 @@ namespace BattleSystemECS.Core.GAS
                 _store.QueueEnemyDeath(targetId, request.OwnerPlayerId, request.Sequence, request.Source);
             }
             return new ResourceApplyResult(true, applied, ResourceRejectionReason.None);
-            }
         }
 
         private ResourceApplyResult ValidateLiveResourceRequest(ResourceRequest request, ResourceKind kind,
@@ -417,81 +394,74 @@ namespace BattleSystemECS.Core.GAS
         // 并在 KillConfirmed 之前发布 ResourceChanged。
         internal float ApplyLifecycleGold(int playerId, float delta, EntityHandle source, long sequence, int ownerPlayerId)
         {
+            _store.AssertOwnerThread();
             if (!Valid(playerId) || ownerPlayerId < 0 || ownerPlayerId >= ComponentStore.MAX_PLAYERS || !Finite(delta)) return 0f;
-            lock (_eventCommitLock)
-            {
-                if (!Events.CanPublish(1, true)) { RecordRejection(ResourceRejectionReason.RequestQueueOverflow); return 0f; }
-                float before = _store.PlayerGold[playerId];
-                float applied = ApplyGold(playerId, delta);
-                if (!PublishResourceFact(new GameplayEvent(GameplayEventType.ResourceChanged, source, _store.GetEntityHandle(playerId), sequence, ownerPlayerId: ownerPlayerId)))
-                { _store.PlayerGold[playerId] = before; return 0f; }
-                return applied;
-            }
+            if (!Events.CanPublish(1, true)) { RecordRejection(ResourceRejectionReason.RequestQueueOverflow); return 0f; }
+            float before = _store.PlayerGold[playerId];
+            float applied = ApplyGold(playerId, delta);
+            if (!PublishResourceFact(new GameplayEvent(GameplayEventType.ResourceChanged, source, _store.GetEntityHandle(playerId), sequence, ownerPlayerId: ownerPlayerId)))
+            { _store.PlayerGold[playerId] = before; return 0f; }
+            return applied;
         }
         internal float StageLifecycleGold(int playerId, float delta, EntityHandle source, long sequence, int ownerPlayerId,
             GameplayEventQueue.GameplayEventReservation reservation)
         {
-            lock (_eventCommitLock)
-            {
-                if (!Valid(playerId) || ownerPlayerId < 0 || ownerPlayerId >= ComponentStore.MAX_PLAYERS || !Finite(delta)) return 0f;
-                float applied = ApplyGold(playerId, delta);
-                reservation.StageSecond(new GameplayEvent(GameplayEventType.ResourceChanged, source,
-                    _store.GetEntityHandle(playerId), sequence, ownerPlayerId: ownerPlayerId));
-                return applied;
-            }
+            _store.AssertOwnerThread();
+            if (!Valid(playerId) || ownerPlayerId < 0 || ownerPlayerId >= ComponentStore.MAX_PLAYERS || !Finite(delta)) return 0f;
+            float applied = ApplyGold(playerId, delta);
+            reservation.StageSecond(new GameplayEvent(GameplayEventType.ResourceChanged, source,
+                _store.GetEntityHandle(playerId), sequence, ownerPlayerId: ownerPlayerId));
+            return applied;
         }
         internal float ApplyLifecycleMana(int playerId, float delta, EntityHandle source, long sequence, int ownerPlayerId)
         {
+            _store.AssertOwnerThread();
             if (!Valid(playerId) || ownerPlayerId < 0 || ownerPlayerId >= ComponentStore.MAX_PLAYERS || !Finite(delta)) return 0f;
-            lock (_eventCommitLock)
-            {
-                if (!Events.CanPublish(1, true)) { RecordRejection(ResourceRejectionReason.RequestQueueOverflow); return 0f; }
-                float before = _store.PlayerMana[playerId];
-                float applied = ApplyMana(playerId, delta);
-                if (!PublishResourceFact(new GameplayEvent(GameplayEventType.ResourceChanged, source, _store.GetEntityHandle(playerId), sequence, ownerPlayerId: ownerPlayerId)))
-                { _store.PlayerMana[playerId] = before; return 0f; }
-                return applied;
-            }
+            if (!Events.CanPublish(1, true)) { RecordRejection(ResourceRejectionReason.RequestQueueOverflow); return 0f; }
+            float before = _store.PlayerMana[playerId];
+            float applied = ApplyMana(playerId, delta);
+            if (!PublishResourceFact(new GameplayEvent(GameplayEventType.ResourceChanged, source, _store.GetEntityHandle(playerId), sequence, ownerPlayerId: ownerPlayerId)))
+            { _store.PlayerMana[playerId] = before; return 0f; }
+            return applied;
         }
         internal float StageLifecycleMana(int playerId, float delta, EntityHandle source, long sequence, int ownerPlayerId,
             GameplayEventQueue.GameplayEventReservation reservation)
         {
-            lock (_eventCommitLock)
-            {
-                if (!Valid(playerId) || ownerPlayerId < 0 || ownerPlayerId >= ComponentStore.MAX_PLAYERS || !Finite(delta)) return 0f;
-                float applied = ApplyMana(playerId, delta);
-                reservation.StageSecond(new GameplayEvent(GameplayEventType.ResourceChanged, source,
-                    _store.GetEntityHandle(playerId), sequence, ownerPlayerId: ownerPlayerId));
-                return applied;
-            }
+            _store.AssertOwnerThread();
+            if (!Valid(playerId) || ownerPlayerId < 0 || ownerPlayerId >= ComponentStore.MAX_PLAYERS || !Finite(delta)) return 0f;
+            float applied = ApplyMana(playerId, delta);
+            reservation.StageSecond(new GameplayEvent(GameplayEventType.ResourceChanged, source,
+                _store.GetEntityHandle(playerId), sequence, ownerPlayerId: ownerPlayerId));
+            return applied;
         }
         private bool PublishResourceFact(GameplayEvent fact)
         {
             if (Events.TryPublish(fact, true)) return true;
-            Interlocked.Increment(ref _eventPublicationFailureCount);
-            Volatile.Write(ref _eventPublicationFailed, 1);
+            _eventPublicationFailureCount++;
+            _eventPublicationFailed = 1;
             return false;
         }
         // 仅保留给旧存档/初始化适配；运行时资源变化必须提交 ResourceRequest。
-        public float Heal(int playerId, float amount) { if (!Valid(playerId) || amount <= 0f || !Finite(amount)) return 0f; var old = _store.PlayerCurrentHealth[playerId]; var next = Clamp(old + amount, _store.PlayerMaxHealth[playerId]); _store.PlayerCurrentHealth[playerId] = next; return next - old; }
-        public float ApplyShield(int playerId, float delta) { if (!Valid(playerId) || !Finite(delta)) return 0f; var old = _store.PlayerShield[playerId]; var next = Math.Max(0f, old + delta); _store.PlayerShield[playerId] = next; return next - old; }
-        public float ApplyMana(int playerId, float delta) { if (!Valid(playerId) || !Finite(delta)) return 0f; var old = _store.PlayerMana[playerId]; var next = Clamp(old + delta, _store.PlayerMaxMana[playerId]); _store.PlayerMana[playerId] = next; return next - old; }
-        public float ApplyGold(int playerId, float delta) { if (!Valid(playerId) || !Finite(delta)) return 0f; var old = _store.PlayerGold[playerId]; var next = Math.Max(0f, old + delta); _store.PlayerGold[playerId] = next; return next - old; }
-        public float SetMaxHealth(int playerId, float value) { if (!Valid(playerId) || !Finite(value)) return 0f; var old = _store.PlayerMaxHealth[playerId]; var next = Math.Max(0f, value); _store.PlayerMaxHealth[playerId] = next; if (_store.PlayerCurrentHealth[playerId] > next) _store.PlayerCurrentHealth[playerId] = next; return next - old; }
+        public float Heal(int playerId, float amount) { _store.AssertOwnerThread(); if (!Valid(playerId) || amount <= 0f || !Finite(amount)) return 0f; var old = _store.PlayerCurrentHealth[playerId]; var next = Clamp(old + amount, _store.PlayerMaxHealth[playerId]); _store.PlayerCurrentHealth[playerId] = next; return next - old; }
+        public float ApplyShield(int playerId, float delta) { _store.AssertOwnerThread(); if (!Valid(playerId) || !Finite(delta)) return 0f; var old = _store.PlayerShield[playerId]; var next = Math.Max(0f, old + delta); _store.PlayerShield[playerId] = next; return next - old; }
+        public float ApplyMana(int playerId, float delta) { _store.AssertOwnerThread(); if (!Valid(playerId) || !Finite(delta)) return 0f; var old = _store.PlayerMana[playerId]; var next = Clamp(old + delta, _store.PlayerMaxMana[playerId]); _store.PlayerMana[playerId] = next; return next - old; }
+        public float ApplyGold(int playerId, float delta) { _store.AssertOwnerThread(); if (!Valid(playerId) || !Finite(delta)) return 0f; var old = _store.PlayerGold[playerId]; var next = Math.Max(0f, old + delta); _store.PlayerGold[playerId] = next; return next - old; }
+        public float SetMaxHealth(int playerId, float value) { _store.AssertOwnerThread(); if (!Valid(playerId) || !Finite(value)) return 0f; var old = _store.PlayerMaxHealth[playerId]; var next = Math.Max(0f, value); _store.PlayerMaxHealth[playerId] = next; if (_store.PlayerCurrentHealth[playerId] > next) _store.PlayerCurrentHealth[playerId] = next; return next - old; }
         private float SetCurrentHealth(int id, float value) { if (!Valid(id) || !Finite(value)) return 0f; var old = _store.PlayerCurrentHealth[id]; var next = Clamp(value, _store.PlayerMaxHealth[id]); _store.PlayerCurrentHealth[id] = next; return next - old; }
         private float ApplyCurrentHealthDelta(int id, float delta) { if (!Valid(id) || !Finite(delta)) return 0f; var old = _store.PlayerCurrentHealth[id]; var next = Clamp(old + delta, _store.PlayerMaxHealth[id]); _store.PlayerCurrentHealth[id] = next; return next - old; }
         private float SetMana(int id, float value) { if (!Valid(id) || !Finite(value)) return 0f; var old = _store.PlayerMana[id]; var next = Clamp(value, _store.PlayerMaxMana[id]); _store.PlayerMana[id] = next; return next - old; }
         private float SetGold(int id, float value) { if (!Valid(id) || !Finite(value)) return 0f; var old = _store.PlayerGold[id]; var next = Math.Max(0f, value); _store.PlayerGold[id] = next; return next - old; }
         private float SetShield(int id, float value) { if (!Valid(id) || !Finite(value)) return 0f; var old = _store.PlayerShield[id]; var next = Math.Max(0f, value); _store.PlayerShield[id] = next; return next - old; }
         // 兼容旧战斗数值：死亡队列在帧末解析，允许 HP 暂时低于 0；ResourceRequest 路径仍执行资源夹紧。
-        internal void ApplyEnemyHealthDamage(int id, float amount) { if (ComponentStore.IsValidEntity(id) && _store.EnemyActive[id] && Finite(amount)) _store.EnemyHealth[id] -= Math.Max(0f, amount); }
-        internal void ClampEnemyHealthAtZero(int id) { if (ComponentStore.IsValidEntity(id) && _store.EnemyActive[id] && _store.EnemyHealth[id] < 0f) _store.EnemyHealth[id] = 0f; }
-        internal void SetEnemyShield(int id, float value) { if (ComponentStore.IsValidEntity(id) && _store.EnemyActive[id] && Finite(value)) _store.EnemyShield[id] = Math.Max(0f, value); }
-        /// <summary>调用方已持有 store 提交锁（DamageResolver.CommitLocked），省去重入加锁。</summary>
+        internal void ApplyEnemyHealthDamage(int id, float amount) { _store.AssertOwnerThread(); if (ComponentStore.IsValidEntity(id) && _store.EnemyActive[id] && Finite(amount)) _store.EnemyHealth[id] -= Math.Max(0f, amount); }
+        internal void ClampEnemyHealthAtZero(int id) { _store.AssertOwnerThread(); if (ComponentStore.IsValidEntity(id) && _store.EnemyActive[id] && _store.EnemyHealth[id] < 0f) _store.EnemyHealth[id] = 0f; }
+        internal void SetEnemyShield(int id, float value) { _store.AssertOwnerThread(); if (ComponentStore.IsValidEntity(id) && _store.EnemyActive[id] && Finite(value)) _store.EnemyShield[id] = Math.Max(0f, value); }
+        // Legacy internal entry name retained for DamageResolver; owner-thread only.
         internal void ApplyEnemyDamageResourcesUnderCommitLock(int id, float damage, ElementType element, bool ignoreShield, bool execute)
-            => ApplyEnemyDamageResourcesLocked(id, damage, element, ignoreShield, execute);
-        private void ApplyEnemyDamageResourcesLocked(int id, float damage, ElementType element, bool ignoreShield, bool execute)
+            => ApplyEnemyDamageResourcesOwner(id, damage, element, ignoreShield, execute);
+        private void ApplyEnemyDamageResourcesOwner(int id, float damage, ElementType element, bool ignoreShield, bool execute)
         {
+            _store.AssertOwnerThread();
             if (!ComponentStore.IsValidEntity(id) || !_store.EnemyActive[id] || !Finite(damage) || damage <= 0f) return;
             float floor = _store.EnemyMinHealthFloor[id];
             if (!execute && floor > 0f && _store.EnemyMaxHealth[id] > 0f)

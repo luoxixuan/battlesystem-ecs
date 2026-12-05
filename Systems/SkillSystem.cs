@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
 using BattleSystemECS.Components;
 using BattleSystemECS.Core;
 using BattleSystemECS.Config;
@@ -128,13 +127,13 @@ namespace BattleSystemECS.Systems
         }
 
         // 统一的 AoE 命中收集（替代原先每个 Cast 方法各自 Parallel.ForEach + lock 的模式）：
-        //   - 敌人数 < ParallelMinEnemies：纯串行直写 _mergedHits（跳过 TPL 启停开销）；
-        //   - 否则按 ParallelBatchSize/批分区并行，每批独占一个批缓冲、无锁收集，
+        //   - 敌人数 < MinEnemiesForBatchedCollect：纯串行直写 _mergedHits（跳过 TPL 启停开销）；
+        //   - 否则按 CollectBatchSize/批分区并行，每批独占一个批缓冲、无锁收集，
         //     Parallel.For 全屏障后按批序合并进 _mergedHits（= 敌人索引序，确定性顺序）。
         // 各 Cast 方法只提供 filter 谓词（只读 store + 写自己的缓冲），
         // 命中后的伤害入队/效果应用统一在串行段完成（_skillDamageQueue 仅串行访问，无需锁）。
-        private const int ParallelBatchSize = 256;
-        private const int ParallelMinEnemies = 500;
+        private const int CollectBatchSize = 256;
+        private const int MinEnemiesForBatchedCollect = 500;
         private List<int>[] _hitBatchBuffers = new List<int>[8];
         private readonly List<int> _mergedHits = new List<int>(64);
         private readonly List<int> _catalogTargets = new List<int>(64);
@@ -723,7 +722,7 @@ namespace BattleSystemECS.Systems
         {
             results.Clear();
             int count = activeEnemyIds.Count;
-            if (count < ParallelMinEnemies)
+            if (count < MinEnemiesForBatchedCollect)
             {
                 for (int i = 0; i < count; i++)
                 {
@@ -731,7 +730,7 @@ namespace BattleSystemECS.Systems
                 }
                 return;
             }
-            int numBatches = (count + ParallelBatchSize - 1) / ParallelBatchSize;
+            int numBatches = (count + CollectBatchSize - 1) / CollectBatchSize;
             if (_hitBatchBuffers.Length < numBatches)
             {
                 var grown = new List<int>[numBatches];
@@ -742,19 +741,22 @@ namespace BattleSystemECS.Systems
             for (int b = 0; b < numBatches; b++)
             {
                 if (_hitBatchBuffers[b] == null)
-                    _hitBatchBuffers[b] = new List<int>(ParallelBatchSize);
+                    _hitBatchBuffers[b] = new List<int>(CollectBatchSize);
             }
-            Parallel.For(0, numBatches, ParallelOptionsCache.HotPath, batchIdx =>
+            for (int serialIndex = 0; serialIndex < numBatches; serialIndex++)
+                CollectSkillHitBatch(serialIndex);
+
+            void CollectSkillHitBatch(int batchIdx)
             {
                 var batchBuffer = _hitBatchBuffers[batchIdx];
                 batchBuffer.Clear();
-                int start = batchIdx * ParallelBatchSize;
-                int end = Math.Min(start + ParallelBatchSize, count);
+                int start = batchIdx * CollectBatchSize;
+                int end = Math.Min(start + CollectBatchSize, count);
                 for (int i = start; i < end; i++)
                 {
                     filter(activeEnemyIds[i], batchBuffer);
                 }
-            });
+            }
             for (int b = 0; b < numBatches; b++)
             {
                 var batchBuffer = _hitBatchBuffers[b];

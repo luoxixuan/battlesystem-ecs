@@ -1,6 +1,5 @@
 #nullable enable
 using System;
-using System.Threading.Tasks;
 using BattleSystemECS.Core;
 
 namespace BattleSystemECS.Systems
@@ -108,12 +107,15 @@ namespace BattleSystemECS.Systems
             // boundary), so we use the IReadOnlyList<int> ActiveEnemyIds directly and
             // reference it by index from the parallel body.
             var activeEnemies = activeEnemiesList;
-            Parallel.For(0, enemyCount, ParallelOptionsCache.HotPath, i =>
+            for (int serialIndex = 0; serialIndex < enemyCount; serialIndex++)
+                CollectFrostZoneSlot(serialIndex);
+
+            void CollectFrostZoneSlot(int i)
             {
                 int eid = activeEnemies[i];
                 if (!store.EnemyActive[eid]) return;
                 store.EnemyFrostZoneSlowMultiplier[eid] = 1f;
-            });
+            }
 
             // Step 3: resolve. Walk each frost tower and apply MIN(zone factor, current
             // multiplier) to all enemies within radius. Done serially: tower count is

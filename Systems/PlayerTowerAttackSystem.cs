@@ -1,7 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Threading;
-using System.Threading.Tasks;
 using BattleSystemECS.Components;
 using BattleSystemECS.Core;
 using BattleSystemECS.Config;
@@ -80,12 +78,12 @@ namespace BattleSystemECS.Systems
         //（每类型一条），串行段按对应的抗性/护甲/免疫路径分别结算。
         //
         // 收集策略（帧稳态零分配 + 并行段无锁）：
-        //   - 敌人数 < ParallelMinEnemies：纯串行直写 _mergedDamage（跳过 TPL 启停开销）；
-        //   - 否则按 ParallelBatchSize/批分区并行，每批独占一个批缓冲（_batchDamageBuffers），
+        //   - 敌人数 < MinEnemiesForBatchedCollect：纯串行直写 _mergedDamage（跳过 TPL 启停开销）；
+        //   - 否则按 CollectBatchSize/批分区并行，每批独占一个批缓冲（_batchDamageBuffers），
         //     任意两个线程不写同一个 List —— 消除旧实现"并行段每命中抢全局锁"的串行化。
         //     Parallel.For 本身是全屏障，帧末串行段按批序合并进 _mergedDamage 后统一结算。
-        private const int ParallelBatchSize = 256;
-        private const int ParallelMinEnemies = 500;
+        private const int CollectBatchSize = 256;
+        private const int MinEnemiesForBatchedCollect = 500;
         private List<(int enemyId, float damage, bool wasCrit, DamageType damageType)>[] _batchDamageBuffers
             = new List<(int, float, bool, DamageType)>[8];
         private readonly List<(int enemyId, float damage, bool wasCrit, DamageType damageType)> _mergedDamage
@@ -222,7 +220,7 @@ public void SetWaveNumber(int waveNumber)
             var merged = _mergedDamage;
             merged.Clear();
             int enemyCount = activeEnemyIds != null ? activeEnemyIds.Count : 0;
-            if (enemyCount < ParallelMinEnemies)
+            if (enemyCount < MinEnemiesForBatchedCollect)
             {
                 for (int i = 0; i < enemyCount; i++)
                 {
@@ -231,7 +229,7 @@ public void SetWaveNumber(int waveNumber)
             }
             else
             {
-                int numBatches = (enemyCount + ParallelBatchSize - 1) / ParallelBatchSize;
+                int numBatches = (enemyCount + CollectBatchSize - 1) / CollectBatchSize;
                 if (_batchDamageBuffers.Length < numBatches)
                 {
                     var grown = new List<(int, float, bool, DamageType)>[numBatches];
@@ -242,19 +240,22 @@ public void SetWaveNumber(int waveNumber)
                 for (int b = 0; b < numBatches; b++)
                 {
                     if (_batchDamageBuffers[b] == null)
-                        _batchDamageBuffers[b] = new List<(int, float, bool, DamageType)>(ParallelBatchSize);
+                        _batchDamageBuffers[b] = new List<(int, float, bool, DamageType)>(CollectBatchSize);
                 }
-                Parallel.For(0, numBatches, ParallelOptionsCache.HotPath, batchIdx =>
+                for (int serialIndex = 0; serialIndex < numBatches; serialIndex++)
+                    CollectPlayerAttackBatch(serialIndex);
+
+                void CollectPlayerAttackBatch(int batchIdx)
                 {
                     var batchBuffer = _batchDamageBuffers[batchIdx];
                     batchBuffer.Clear();
-                    int start = batchIdx * ParallelBatchSize;
-                    int end = Math.Min(start + ParallelBatchSize, enemyCount);
+                    int start = batchIdx * CollectBatchSize;
+                    int end = Math.Min(start + CollectBatchSize, enemyCount);
                     for (int i = start; i < end; i++)
                     {
                         CollectEnemyDamage(activeEnemyIds, i, baseDamage, batchBuffer);
                     }
-                });
+                }
                 // Parallel.For 是全屏障 —— 此处串行按批序合并（= 敌人索引序，确定性顺序）
                 for (int b = 0; b < numBatches; b++)
                 {

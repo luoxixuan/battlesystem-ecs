@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
 using BattleSystemECS.Core;
 
 namespace BattleSystemECS.Systems
@@ -22,7 +21,6 @@ namespace BattleSystemECS.Systems
         // 并行段按活跃敌人索引独占写入，串行段按同一稳定顺序提交。
         private readonly ManaBurnEvent[] _manaBurnEvents = new ManaBurnEvent[ComponentStore.MAX_ENTITIES];
         private readonly bool[] _hasManaBurnEvent = new bool[ComponentStore.MAX_ENTITIES];
-        private readonly Action<int> _collectBatch;
         private List<int> _activeEnemyIds;
         private int _activeEnemyCount;
         private int _preparedSpan;
@@ -38,7 +36,6 @@ namespace BattleSystemECS.Systems
         {
             this.store = store;
             this.playerId = playerId;
-            _collectBatch=CollectBatch;
         }
 
         public void SetTurn(int turn)
@@ -57,9 +54,9 @@ namespace BattleSystemECS.Systems
 
             // Phase 1: parallel collection of mana burn events
             // Only enemies with EnemyManaBurnAmount > 0 can burn mana
-            int parallelThreshold = 500;
+            int minEnemiesForBatchedCollect = 500;
 
-            if (count < parallelThreshold)
+            if (count < minEnemiesForBatchedCollect)
             {
                 // Sequential path — avoid Parallel.For overhead for small counts
                 for (int i = 0; i < count; i++)
@@ -81,7 +78,8 @@ namespace BattleSystemECS.Systems
                 _activeEnemyIds=activeEnemyIds;
                 _activeEnemyCount=count;
                 int numBatches = (count + BatchSize - 1) / BatchSize;
-                Parallel.For(0, numBatches, ParallelOptionsCache.Capped4, _collectBatch);
+                for (int batchIdx = 0; batchIdx < numBatches; batchIdx++)
+                    CollectBatch(batchIdx);
             }
 
             // Phase 2: serial execution — apply mana drain

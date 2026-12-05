@@ -1,5 +1,4 @@
 using System;
-using System.Threading.Tasks;
 using BattleSystemECS.Core;
 using BattleSystemECS.Components;
 using BattleSystemECS.Core.GAS;
@@ -82,7 +81,10 @@ namespace BattleSystemECS.Systems
             Array.Clear(_hasFrostEvent,0,count);
             _frostCollectCount=count;
 
-            Parallel.For(0, count, ParallelOptionsCache.HotPath, i =>
+            for (int serialIndex = 0; serialIndex < count; serialIndex++)
+                CollectFrostbiteSlot(serialIndex);
+
+            void CollectFrostbiteSlot(int i)
             {
                 int enemyId = activeEnemyIds[i];
                 if (!store.EnemyActive[enemyId]) return;
@@ -125,7 +127,7 @@ namespace BattleSystemECS.Systems
                     store.EnemyFrostbiteDurationLeft[enemyId] = durLeft;
                     if (timer > 0f) store.EnemyFrostbiteTimer[enemyId] = timer;
                 }
-            });
+            }
         }
 
         /// <summary>

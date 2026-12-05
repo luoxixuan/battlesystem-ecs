@@ -1,5 +1,4 @@
 using System;
-using System.Threading.Tasks;
 using BattleSystemECS.Core;
 using BattleSystemECS.Components;
 using BattleSystemECS.Core.GAS;
@@ -33,12 +32,6 @@ namespace BattleSystemECS.Systems
         public void SetTurn(int turn)
         {
             // No per-turn cache needed — direct array access
-        }
-
-        private void RunUpdateBurrowSlotParallel(System.Collections.Generic.List<int> activeEnemyIds, int count)
-        {
-            Parallel.For(0, count, ParallelOptionsCache.HotPath,
-                i => UpdateBurrowSlot(activeEnemyIds, i));
         }
 
         private void UpdateBurrowSlot(System.Collections.Generic.List<int> activeEnemyIds, int i)
@@ -117,15 +110,8 @@ namespace BattleSystemECS.Systems
             Array.Clear(_hasEmergeAoeEvent,0,count);
             _emergeCollectCount=count;
 
-            if (count <= ParallelOptionsCache.SmallEnemyBatch || Environment.ProcessorCount == 1)
-            {
-                for (int i = 0; i < count; i++)
-                    UpdateBurrowSlot(activeEnemyIds, i);
-            }
-            else
-            {
-                RunUpdateBurrowSlotParallel(activeEnemyIds, count);
-            }
+            for (int i = 0; i < count; i++)
+                UpdateBurrowSlot(activeEnemyIds, i);
         }
 
         /// <summary>
