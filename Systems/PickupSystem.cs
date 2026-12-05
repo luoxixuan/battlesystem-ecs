@@ -27,6 +27,10 @@ namespace BattleSystemECS.Systems
         private readonly ComponentStore store;
         private readonly GameConfig gameConfig;
         private readonly IRenderer renderer;
+        private readonly bool _isPlainConsoleLogger;
+
+        // A custom renderer can observe the call regardless of ConsoleLogger.EnableLog.
+        private bool ShouldWritePickupLog => !_isPlainConsoleLogger || ConsoleLogger.EnableLog;
 
         private const int MAX_PICKUP = 1024;
 
@@ -38,6 +42,7 @@ namespace BattleSystemECS.Systems
             this.store = store ?? throw new ArgumentNullException(nameof(store));
             this.gameConfig = gameConfig ?? throw new ArgumentNullException(nameof(gameConfig));
             this.renderer = renderer;
+            _isPlainConsoleLogger = renderer?.GetType() == typeof(ConsoleLogger);
             store.OnEnemyKilled += OnEnemyKilledHandler;
         }
 
@@ -266,7 +271,7 @@ namespace BattleSystemECS.Systems
                 {
                     float current = store.GetPlayerGold(playerId);
                     store.SetPlayerGold(playerId, current + value);
-                    renderer.Log($"[PICKUP] GoldPile collected: +{value} gold");
+                    if (ShouldWritePickupLog) renderer.Log($"[PICKUP] GoldPile collected: +{value} gold");
                     break;
                 }
                 case 1: // HealthPack
@@ -275,7 +280,7 @@ namespace BattleSystemECS.Systems
                     float maxHealth = store.PlayerMaxHealth[playerId];
                     float healed = Math.Min(value, maxHealth - currentHealth);
                     store.ApplyPlayerResourceAuthority(playerId, playerId, new Core.GAS.AttributeKey(3), healed);
-                    renderer.Log($"[PICKUP] HealthPack collected: +{healed} HP");
+                    if (ShouldWritePickupLog) renderer.Log($"[PICKUP] HealthPack collected: +{healed} HP");
                     break;
                 }
                 case 2: // ManaOrb
@@ -284,14 +289,14 @@ namespace BattleSystemECS.Systems
                     float maxMana = store.PlayerMaxMana[playerId];
                     float restored = Math.Min(value, maxMana - currentMana);
                     store.ApplyPlayerResourceAuthority(playerId, playerId, new Core.GAS.AttributeKey(7), restored);
-                    renderer.Log($"[PICKUP] ManaOrb collected: +{restored} mana");
+                    if (ShouldWritePickupLog) renderer.Log($"[PICKUP] ManaOrb collected: +{restored} mana");
                     break;
                 }
                 case 3: // SpeedBoost
                 {
                     store.PlayerSlowFactor[playerId] = 1.5f; // 50% speed boost (negative slow = boost)
                     store.PlayerSlowDuration[playerId] = (int)(BUFF_DURATION / 1f); // turns
-                    renderer.Log($"[PICKUP] SpeedBoost collected: +50% speed for {BUFF_DURATION}s");
+                    if (ShouldWritePickupLog) renderer.Log($"[PICKUP] SpeedBoost collected: +50% speed for {BUFF_DURATION}s");
                     break;
                 }
                 case 4: // DamageBoost
@@ -299,7 +304,7 @@ namespace BattleSystemECS.Systems
                     // Apply AttackBoost flag for the buff duration
                     store.PlayerBuffFlags[playerId] |= BuffType.AttackBoost;
                     store.PlayerSlowDuration[playerId] = (int)(BUFF_DURATION / 1f); // reuse slow duration as buff duration counter
-                    renderer.Log($"[PICKUP] DamageBoost collected: +10% damage for {BUFF_DURATION}s");
+                    if (ShouldWritePickupLog) renderer.Log($"[PICKUP] DamageBoost collected: +10% damage for {BUFF_DURATION}s");
                     break;
                 }
             }

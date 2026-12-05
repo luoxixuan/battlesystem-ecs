@@ -62,5 +62,48 @@ namespace BattleSystemECS.Tests.Mechanisms.Movement
             Assert.Equal(ExpectedRatios, ratios);
         }
 
+        [Fact]
+        public void DenseCounterDoesNotCarryCountsAcrossMovingCellRanges()
+        {
+            Player();
+            Config.Stacking.PenaltyPerStack = Penalty;
+            Config.Stacking.MaxStackSlow = MaxSlow;
+            int a = Stunned(2f, 3f);
+            int b = Stunned(2f, 3f);
+            int c = Stunned(3f, 3f);
+            var movement = new EnemyMovementSystem(Store, 0, gameConfig: Config);
+
+            void Tick(int turn)
+            {
+                movement.SetTurn(turn);
+                movement.Update();
+            }
+
+            Tick(0);
+            Assert.Equal(1, Store.EnemyStackCount[a]);
+            Assert.Equal(1, Store.EnemyStackCount[b]);
+            Assert.Equal(0, Store.EnemyStackCount[c]);
+
+            Store.PositionX[b] = 3f;
+            Tick(1);
+            Assert.Equal(0, Store.EnemyStackCount[a]);
+            Assert.Equal(1, Store.EnemyStackCount[b]);
+            Assert.Equal(1, Store.EnemyStackCount[c]);
+
+            // Force the sparse branch, then return to the original dense range.
+            Store.PositionY[a] = 5_000_000f;
+            Tick(2);
+            Assert.Equal(0, Store.EnemyStackCount[a]);
+            Assert.Equal(1, Store.EnemyStackCount[b]);
+
+            Store.PositionY[a] = 3f;
+            Store.PositionX[b] = 4f;
+            Tick(3);
+            Assert.Equal(0, Store.EnemyStackCount[a]);
+            Assert.Equal(0, Store.EnemyStackCount[b]);
+            Assert.Equal(0, Store.EnemyStackCount[c]);
+            Assert.Equal(1f, Store.EnemyStackSlowRatio[c]);
+        }
+
     }
 }

@@ -11,6 +11,7 @@ namespace BattleSystemECS.Core
     /// </summary>
     public static class ParallelOptionsCache
     {
+        internal const int SmallEnemyBatch = 512;
         /// <summary>与 TPL 默认一致：并行度 = 逻辑处理器数。</summary>
         public static readonly ParallelOptions HotPath = new ParallelOptions
         {

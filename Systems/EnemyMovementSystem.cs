@@ -45,6 +45,7 @@ namespace BattleSystemECS.Systems
         private const long StackDenseMinSpan = 1 << 14;
         private long[] _stackKeys = Array.Empty<long>();
         private int[] _stackDenseCounts = Array.Empty<int>();
+        private int[] _stackTouchedSlots = Array.Empty<int>();
         // 并行阶段按活跃敌人索引独占写入，串行阶段再按稳定顺序合并到塔。
         private readonly int[] _palisadeContactTowerByEnemyIndex = new int[ComponentStore.MAX_ENTITIES];
         private readonly int[] _palisadeTouchedTowerOrder = new int[ComponentStore.MAX_ENTITIES];
@@ -128,6 +129,626 @@ namespace BattleSystemECS.Systems
         // is a single null-check and skipped entirely (zero overhead on the common case).
         private global::BattleSystemECS.Content.Contracts.IBossTrailCollector _bossTrailSystem;
 
+        private void RunMoveSlotParallel(System.Collections.Generic.List<int> activeEnemyIds, int count)
+        {
+            Parallel.For(0, count, ParallelOptionsCache.HotPath,
+                i => MoveSlot(activeEnemyIds, i));
+        }
+
+        private void MoveSlot(System.Collections.Generic.List<int> activeEnemyIds, int i)
+        {
+            _palisadeContactTowerByEnemyIndex[i] = -1;
+            int enemyId = activeEnemyIds[i];
+            if (!store.EnemyActive[enemyId])
+                return;
+
+            // ── Path Tile Cost (Round 89) — derive per-enemy terrain mults from current node ──
+            // Read the enemy's current target waypoint and look up that node's terrain tag.
+            // If the enemy has no path (EnemyPathId < 0) or no valid node index, mults
+            // default to 1.0f (neutral). This block runs unconditionally for live enemies
+            // so that even stunned/CC'd enemies carry the current path-terrain state for
+            // the DamageResolver site (otherwise damage applied mid-stun would miss
+            // the Snow bonus).
+            int pathNodeIdx = store.EnemyPathNodeIndex[enemyId];
+            int pathTerrain = store.GetPathNodeTerrain(pathNodeIdx);
+            float speedMult = 1f;
+            float dmgMult = 1f;
+            switch (pathTerrain)
+            {
+                case 1: speedMult = 0.75f; break;        // Slow: -25% speed
+                case 2: speedMult = 1.25f; break;        // Boost: +25% speed
+                case 3: dmgMult   = 1.15f; break;        // Snow: +15% dmg taken
+                case 4: dmgMult   = 1.0f; break;         // Heal tile: handled at kill site (no HP regen mid-path); reserved
+                case 5: speedMult = 0f; break;           // Wall: stop in place (speed = 0)
+                default: break;                          // 0 = neutral; other = unknown → no effect
+            }
+            store.EnemyPathTerrainSpeedMult[enemyId] = speedMult;
+            store.EnemyPathTerrainDmgMult[enemyId] = dmgMult;
+
+            // ── Round 121 — Direction 1: Runtime Path Branching ──
+            // When the enemy arrives at a waypoint, check if it's a junction. If so,
+            // re-evaluate which path the enemy should follow (HP-based / tower-density /
+            // type-based) and reset the path segment so movement continues from the new
+            // path's first waypoint. O(1) early-out via _pathfindingHasJunctions.
+            // Round 121 fix: read ex/ey here so the junction helper (CountTowersNearEnemy)
+            // can use them; they are also reused by the palisade block below (no double-read).
+            float ex = store.PositionX[enemyId];
+            float ey = store.PositionY[enemyId];
+            if (_pathfindingHasJunctions)
+            {
+                int curPath = store.EnemyPathId[enemyId];
+                int curNode = store.EnemyPathNodeIndex[enemyId];
+                int segStart = store.EnemyPathSegmentStartIndex[enemyId];
+                // Trigger condition: enemy is on a path with a valid node index, and either
+                // it just reached the last node in the segment OR its node index is now
+                // beyond the segment start (segment closed). Either way the segment is done.
+                if (curPath >= 0 && curNode >= 0 && curNode > segStart)
+                {
+                    JunctionDef junc = _pathfinding.GetJunction(curPath, curNode);
+                    if (junc != null)
+                    {
+                        int towerCount = CountTowersNearEnemy(ex, ey, junc.TowerDensityRadius);
+                        bool isBoss = IsBossEnemy(enemyId);
+                        int newPath = global::BattleSystemECS.Content.Contracts.PathNavigationRules.EvaluateJunction(
+                            junc,
+                            store.EnemyHealth[enemyId],
+                            store.EnemyMaxHealth[enemyId],
+                            isBoss,
+                            towerCount);
+                        if (newPath >= 0 && newPath != curPath)
+                        {
+                            // Re-assign to new path; reset segment start so the next
+                            // junction is detected after the new path's first waypoint.
+                            store.EnemyPathId[enemyId] = newPath;
+                            store.EnemyPathNodeIndex[enemyId] = 0;
+                            store.EnemyPathSegmentStartIndex[enemyId] = 0;
+                            // Cached speedMult/dmgMult above were computed for the OLD node,
+                            // which is fine — the enemy is at the junction waypoint, not
+                            // moving toward a new one yet (movement happens further below).
+                        }
+                    }
+                }
+            }
+
+            // Round 136 — Root CC: rooted enemies cannot MOVE but can still cast + attack.
+            // Decrement BEFORE the stun early-return so root ticks down even while the enemy
+            // is simultaneously stunned (otherwise root would outlast its intended duration
+            // by the length of the stun).
+            if (store.EnemyRootDurationLeft[enemyId] > 0f)
+            {
+                store.EnemyRootDurationLeft[enemyId] -= 1f;
+                if (store.EnemyRootDurationLeft[enemyId] <= 0f)
+                {
+                    store.EnemyRootDurationLeft[enemyId] = 0f;
+                }
+            }
+
+            // Check stun BEFORE decrement so duration=1 blocks exactly 1 frame (current frame),
+            // then decrements to 0 for next frame.
+            if (store.EnemyStunDurationLeft[enemyId] > 0f)
+            {
+                // Stunned: skip movement this frame, then decrement.
+                // After decrement, clear flag if expired.
+                store.EnemyStunDurationLeft[enemyId] -= 1f;
+                if (store.EnemyStunDurationLeft[enemyId] <= 0f)
+                {
+                    store.EnemyStunDurationLeft[enemyId] = 0f;
+                    store.EnemyStunFlag[enemyId] = false;
+                }
+                return;  // stunned enemies skip movement
+            }
+
+            // Round 100 — Palisade tower collision check.
+            // O(1) early-out via ActivePalisadeCount: when no palisade towers exist
+            // (the common case in standard tower compositions), skip the entire loop.
+            // For palisade compositions, O(N×T_palisade) per frame — typically <20 palisades.
+            if (store.EnemyIsFlying[enemyId] == false
+                && _activeTowerList != null
+                && store.ActivePalisadeCount > 0)
+            {
+                int towerCount = _activeTowerList.Count;
+                // Round 121: reuse ex/ey declared at the top of this lambda (path branching
+                // block) so we don't re-read the same PositionX/Y on every enemy.
+                int gx = (int)Math.Floor(ex);
+                int gy = (int)Math.Floor(ey);
+                for (int t = 0; t < towerCount; t++)
+                {
+                    int towerId = _activeTowerList[t];
+                    if (!store.TowerActive[towerId] || !store.TowerIsPalisade[towerId]) continue;
+                    int radius = store.PalisadeBlockRadius[towerId];
+                    int tx = (int)Math.Floor(store.PositionX[towerId]);
+                    int ty = (int)Math.Floor(store.PositionY[towerId]);
+                    int ddx = gx - tx; if (ddx < 0) ddx = -ddx;
+                    int ddy = gy - ty; if (ddy < 0) ddy = -ddy;
+                    // Chebyshev distance ≤ radius (covers 3x3 area when radius=1)
+                    if (ddx > radius || ddy > radius) continue;
+                    // CC-immunity check: respect Mask_Stun bit (Round 97)
+                    int immuneMask = store.EnemyCCImmuneMask[enemyId];
+                    if ((immuneMask & (int)CCImmunityConfig.Mask_Stun) != 0) break;
+                    // Apply stun frames; use Math.Max to avoid extending an in-progress stun
+                    float newStun = store.PalisadeStunFrames[towerId];
+                    if (newStun > store.EnemyStunDurationLeft[enemyId])
+                    {
+                        store.EnemyStunDurationLeft[enemyId] = newStun;
+                        store.EnemyStunFlag[enemyId] = true;
+                    }
+                    // 并行阶段只记录本敌人的接触目标，禁止多个敌人对同一塔做共享 RMW。
+                    if (PalisadeConfig.EnemyContactDamageToPalisade > 0f
+                        && store.PalisadeHP[towerId] > 0f)
+                        _palisadeContactTowerByEnemyIndex[i] = towerId;
+                    break;  // one palisade hit per frame is enough
+                }
+            }
+
+            // Banish check: enemy is removed from the battlefield for N frames.
+            // Decrement timer first (same pattern as Stun), then clear flag if expired.
+            // Banished enemies skip ALL movement logic this frame.
+            if (store.EnemyIsBanished[enemyId])
+            {
+                store.EnemyBanishDurationLeft[enemyId] -= 1f;
+                if (store.EnemyBanishDurationLeft[enemyId] <= 0f)
+                {
+                    store.EnemyBanishDurationLeft[enemyId] = 0f;
+                    store.EnemyIsBanished[enemyId] = false;
+                }
+                return;  // banished enemies skip movement
+            }
+
+            // Stagger / Posture check: enemy in forced hard-CC from a full posture bar.
+            // Staggered enemies skip ALL movement and AI this frame. Tick the stagger
+            // timer (clears the flag when duration elapses) and the post-stagger immunity
+            // timer in the helper. The two timers are decoupled: stagger ends first,
+            // then the immunity period runs.
+            if (store.EnemyIsStaggered[enemyId] || store.EnemyStaggerImmuneTimer[enemyId] > 0f)
+            {
+                store.TickStagger(enemyId, 1f);
+                if (store.EnemyIsStaggered[enemyId])
+                {
+                    return;  // staggered enemies skip movement
+                }
+                // not staggered but in immunity — fall through to normal movement
+            }
+
+            // Interruptible channeling check: enemies that are mid-channel cannot move this
+            // frame. (DISABLED for perf — channeling will still resolve correctly via
+            // TickCastTimers; the visual "frozen in place" effect is approximated by
+            // zeroing move speed when channeling, handled by SetMoveSpeedToZeroIfChanneling
+            // helper. Re-enable if visual lock-in-place is required.)
+            // if (store.EnemyIsChanneling[enemyId])
+            // {
+            //     return;
+            // }
+
+            // Approximation: zero move speed while channeling so position is unchanged.
+            if (store.EnemyIsChanneling[enemyId])
+            {
+                // skip the rest of movement (replicates the early return).
+                // In Parallel.For body, `return` skips to next iteration (equivalent to `continue`).
+                return;
+            }
+
+            // Decrement slow duration and restore base speed when expired (tower-slow tracking)
+            float dur = store.EnemySlowDurationLeft[enemyId];
+            if (dur > 0f)
+            {
+                store.EnemySlowDurationLeft[enemyId] = dur - 1f;
+                if (store.EnemySlowDurationLeft[enemyId] <= 0f)
+                {
+                    store.EnemySlowDurationLeft[enemyId] = 0f;
+                    store.ClearEnemySlow(enemyId);
+                }
+            }
+
+            float moveSpeed = store.EnemyMoveSpeed[enemyId];
+            // Round 176 Direction 7 — Siege base-speed multiplier. Applied FIRST so the
+            // structural slowness is multiplicative with all subsequent slow/boost factors
+            // (terrain, root, weather, stack, frost zone, tether, path tile). Default 1.0
+            // = no slow (inert for non-siege enemies — single float multiply, JIT folds).
+            moveSpeed *= store.EnemySiegeSpeedMult[enemyId];
+            // Apply terrain move speed modifier (Mud/Ice slow)
+            moveSpeed *= store.EnemyTerrainMoveSpeedMult[enemyId];
+            // Apply Chrono Tower time dilation (per-enemy, accumulated min across all chrono towers)
+            moveSpeed *= store.EnemyTimeScale[enemyId];
+            // Round 136 — Root CC: zero move speed while rooted so position update is a no-op.
+            // Rooted enemies can still cast + attack (handled by separate systems).
+            if (store.EnemyRootDurationLeft[enemyId] > 0f) moveSpeed = 0f;
+            // Apply weather move speed modifier (Rain/Fog/Storm slow)
+            if (_weather != null)
+                moveSpeed *= _weather.GetEnemySpeedMultiplier(playerId);
+            // Apply day/night cycle speed modifier
+            if (_dayNight != null)
+                moveSpeed *= _dayNight.GetEnemySpeedMultiplier(playerId);
+            // Apply tile-stacking penalty (crowding slow from previous frame's stack count).
+            // 1.0 = no slow. < 1.0 = penalized. Defaults to 1.0 (no penalty) for first frame after spawn.
+            moveSpeed *= store.EnemyStackSlowRatio[enemyId];
+            // Apply Frost Zone slow (Round 82 Direction 1) — per-enemy multiplier set
+            // earlier in the frame by FrostZoneSystem. 1.0 = no zone, lower = slower.
+            // Multiplicative with all other slow factors (stacking is intentional:
+            // multiple zone types can each contribute their share of the slow).
+            moveSpeed *= store.EnemyFrostZoneSlowMultiplier[enemyId];
+            // Apply Tether lock-chain slow factor (set by previous frame's ResolveTetherEnforcement).
+            // 1.0 = no slow. 0.5 = 50% speed when chain is over-length. Defaults to 1.0.
+            moveSpeed *= store.EnemyTetherSlowFactor[enemyId];
+            // Apply Path Tile Cost (Round 89) — waypoint-segment terrain mult. Default 1.0
+            // for neutral nodes and off-path enemies. Stacks multiplicatively with the
+            // other slow/boost factors so e.g. Snow+Slow = -25% from both channels.
+            moveSpeed *= store.EnemyPathTerrainSpeedMult[enemyId];
+            if (moveSpeed < 0f) moveSpeed = 0f; // safety clamp
+
+            // ── Free-Roam / Wandering branch (Round 84 Direction 6) ─────────────────
+            // Off-path enemies (EnemyIsFreeRoam = true) ignore both the waypoint system
+            // and the player-direction (dirEnum) branch. Their target is set by
+            // WanderRoamSystem each frame, so here we just normalize the (target - pos)
+            // vector, scale by moveSpeed, and update position. Zero path-movement cost
+            // (no Lure/Pull/Tower scans, no Leap trigger check, no path-deviation
+            // sine/random), keeping the per-frame cost for free-roam enemies at O(1).
+            if (store.EnemyIsFreeRoam[enemyId])
+            {
+                float wx = store.EnemyWanderTargetX[enemyId];
+                float wy = store.EnemyWanderTargetY[enemyId];
+                float curX = store.PositionX[enemyId];
+                float curY = store.PositionY[enemyId];
+                float wdx = wx - curX;
+                float wdy = wy - curY;
+                float wlen = (float)Math.Sqrt(wdx * wdx + wdy * wdy);
+                if (wlen > 0.001f)
+                {
+                    // Normalize then scale by moveSpeed (already has all slow multipliers).
+                    // If we're already within (moveSpeed) of the target, snap to it so we
+                    // don't oscillate around the destination cell.
+                    if (wlen <= moveSpeed)
+                    {
+                        store.PositionX[enemyId] = wx;
+                        store.PositionY[enemyId] = wy;
+                    }
+                    else
+                    {
+                        float invLen = 1f / wlen;
+                        store.PositionX[enemyId] = curX + wdx * invLen * moveSpeed;
+                        store.PositionY[enemyId] = curY + wdy * invLen * moveSpeed;
+                        // Update move-direction so backstab/stealth-aware systems
+                        // (which read EnemyMoveDirX/Y) see a sensible direction.
+                        store.EnemyMoveDirX[enemyId] = wdx * invLen;
+                        store.EnemyMoveDirY[enemyId] = wdy * invLen;
+                    }
+                }
+                // Clamp position to map bounds (defensive — WanderRoamSystem clamps
+                // the *target* but the *current* position can drift if a slow brought
+                // it within range of the edge in a previous frame).
+                float clampedX = store.PositionX[enemyId];
+                if (clampedX < 0f) clampedX = 0f;
+                if (clampedX > mapWidthMinusOne) clampedX = mapWidthMinusOne;
+                float clampedY = store.PositionY[enemyId];
+                if (clampedY < 0f) clampedY = 0f;
+                if (clampedY > 19f) clampedY = 19f; // map height = 20
+                store.PositionX[enemyId] = clampedX;
+                store.PositionY[enemyId] = clampedY;
+                return; // skip path-following / enum-switch branches below
+            }
+
+            // Enum-based action dispatch — O(1) per enemy, no string comparison
+            EnemyActionType actionEnum = store.GetEnemyActionEnum(enemyId);
+
+            float x = store.PositionX[enemyId];
+            float y = store.PositionY[enemyId];
+
+            // Waypoint-based movement: if enemy has an assigned path, follow waypoints
+            if (store.EnemyPathId[enemyId] >= 0 && _pathfinding != null)
+            {
+                // Waypoint-following mode: move toward current target waypoint
+                var (dx, dy) = _pathfinding.GetDirectionToNextNode(enemyId);
+                // Use normalized direction × moveSpeed for consistent traversal speed
+                x += dx * moveSpeed;
+                y += dy * moveSpeed;
+
+                // Lure / bait: scan active towers and apply a soft steering offset toward
+                // any tower whose Lure zone encloses this enemy. Differs from Pull (which
+                // is positional force) — Lure adds a velocity bias, allowing the enemy to
+                // escape if the lure weakens (e.g. tower destroyed, radius=0). Linear
+                // proximity: full strength at center, 0 at rim. Default 0/0 = no-op
+                // (loop body's first branch is skipped on hot path).
+                var towerIds = store.ActiveTowerIds;
+                int tCount = towerIds.Count;
+                for (int t = 0; t < tCount; t++)
+                {
+                    int tid = towerIds[t];
+                    if (!store.TowerActive[tid]) continue;
+                    float lureR = store.TowerLureRadius[tid];
+                    if (lureR <= 0f) continue;
+                    float lureS = store.TowerLureStrength[tid];
+                    if (lureS <= 0f) continue;
+                    float tx = store.PositionX[tid];
+                    float ty = store.PositionY[tid];
+                    float ddx = tx - x;
+                    float ddy = ty - y;
+                    float dSq = ddx * ddx + ddy * ddy;
+                    if (dSq > lureR * lureR) continue;
+                    // Inside zone: apply linear proximity-scaled bias toward tower.
+                    // dist near 0 → full strength; dist near radius → near 0.
+                    float d = (float)Math.Sqrt(dSq);
+                    float scale = (d > 0.001f) ? (1f - d / lureR) : 1f;
+                    if (d > 0.001f)
+                    {
+                        x += (ddx / d) * lureS * scale;
+                        y += (ddy / d) * lureS * scale;
+                    }
+                    else
+                    {
+                        // At exact center: nudge by fixed bias in default direction (+x)
+                        // — small enough to not break waypoint logic but visible.
+                        x += lureS * scale;
+                    }
+                }
+
+                // Clamp to map bounds
+                if (x < 0f) x = 0f;
+                if (x > mapWidthMinusOne) x = mapWidthMinusOne;
+
+                store.PositionX[enemyId] = x;
+                store.PositionY[enemyId] = y;
+                // Update move direction for backstab calculation (waypoint-following enemy)
+                // Normalize dx/dy only if non-zero; otherwise keep existing direction
+                float len = (float)Math.Sqrt(dx * dx + dy * dy);
+                if (len > 0.001f)
+                {
+                    store.EnemyMoveDirX[enemyId] = dx / len;
+                    store.EnemyMoveDirY[enemyId] = dy / len;
+                }
+                return; // waypoint movement replaces enum-based movement
+            }
+
+            // Default: move toward player (direction = -1, toward y=0)
+            int dirEnum = -1;
+
+// Aggro Leash: if this enemy has BOTH AggroRange and LeashRange configured, switch into
+            // leashed chase when within AggroRange of the player base. While leashed, hold
+            // position (early return) instead of advancing. If the player moves beyond
+            // LeashRange, disengage and resume normal path-follow.
+            // Both ranges must be > 0 — partial config (only AggroRange set) is treated as
+            // "opt-out" to avoid oscillation: without a LeashRange the enemy would re-leash
+            // every frame after the same-frame auto-disengage, halving forward progress.
+            float aggroRange = store.EnemyAggroRange[enemyId];
+            float leashRange = store.EnemyLeashRange[enemyId];
+            if (aggroRange > 0f && leashRange > 0f && store.EnemyActive[playerId])
+            {
+                float dpx = store.PositionX[playerId];
+                float dpy = store.PositionY[playerId];
+                float distSq = (x - dpx) * (x - dpx) + (y - dpy) * (y - dpy);
+                if (!store.EnemyIsLeashed[enemyId])
+                {
+                    // Outside aggro range: normal path-follow behavior (default -1 Y).
+                    // Within aggro range: capture return point and enter leashed state.
+                    if (distSq <= aggroRange * aggroRange)
+                    {
+                        store.EnemyLeashReturnX[enemyId] = x;
+                        store.EnemyLeashReturnY[enemyId] = y;
+                        store.EnemyIsLeashed[enemyId] = true;
+                    }
+                }
+                else if (distSq > leashRange * leashRange)
+                {
+                    // Already leashed and player moved beyond LeashRange: disengage,
+                    // resume normal path-follow from current position next frame.
+                    store.EnemyIsLeashed[enemyId] = false;
+                }
+                if (store.EnemyIsLeashed[enemyId])
+                {
+                    // Leashed: hold position (no forward Y movement toward player).
+                    // Towers can still target/attack the enemy; only path advance is paused.
+                    return;
+                }
+            }
+
+switch (actionEnum)
+            {
+                case EnemyActionType.Retreat:
+                    dirEnum = 1;
+                    break;
+
+                case EnemyActionType.Dodge:
+                    // X-axis lateral dodge is handled inline in EnemyAISystem (serial).
+                    // Here we still apply forward Y movement toward player.
+                    break;
+
+                case EnemyActionType.Taunt:
+                    // Taunt: attack the forced target instead of moving.
+                    // Skip movement this frame. TowerAttackSystem handles the taunt target attack.
+                    dirEnum = 0; // zero movement
+                    break;
+
+                case EnemyActionType.Charm:
+                    // Charm: attack nearest enemy instead of moving.
+                    // Skip movement this frame. Find nearest enemy and attack it.
+                    dirEnum = 0;
+                    break;
+
+                case EnemyActionType.Leaping:
+                    // Leap / Jump Attack: skip normal pathing. MovementSystem has a
+                    // dedicated ResolveLeapLanding() serial pass that ticks the parabola
+                    // and applies landing AoE. We mark dirEnum=0 and let the dedicated
+                    // branch below handle position interpolation.
+                    dirEnum = 0;
+                    break;
+
+                default:
+                    // Default: move toward player (direction = -1, toward y=0)
+                    break;
+            }
+
+            // Path-deviation (lateral X drift): per-enemy sine or random offset.
+            // Type 0 = none (default, deterministic Y-axis). Type 1 = sine (smooth wave).
+            // Type 2 = random per turn. Amplitude = max |X offset| in world units.
+            int devType = store.EnemyPathDeviationType[enemyId];
+            float devOffsetX = 0f;
+            if (devType == 1)
+            {
+                // Sine: amplitude * sin(turn * freq + phase)
+                float devAmp = store.EnemyPathDeviationAmplitude[enemyId];
+                float devPhase = store.EnemyPathDeviationPhase[enemyId];
+                if (devAmp > 0f)
+                    devOffsetX = devAmp * (float)Math.Sin(_turn * PATH_DEV_SINE_FREQ + devPhase);
+            }
+            else if (devType == 2)
+            {
+                // Random: deterministic per-turn jitter using (seed XOR turn) hash.
+                float devAmp = store.EnemyPathDeviationAmplitude[enemyId];
+                int devSeed = store.EnemyPathDeviationSeed[enemyId];
+                if (devAmp > 0f)
+                {
+                    // Cheap xorshift-like hash, maps to [-1, 1].
+                    int h = (devSeed * 1103515245 + _turn * 12345 + 1013904223) | 0;
+                    h ^= h << 13; h ^= h >> 17; h ^= h << 5;
+                    float unit = ((h & 0x7FFFFFFF) / (float)0x7FFFFFFF) * 2f - 1f;
+                    devOffsetX = devAmp * unit;
+                }
+            }
+
+            // ── Leap / Jump Attack inline handling ────────────────────────────
+            // Three sub-states:
+            //   (A) NOT a leaper (EnemyLeapCooldown < 0): zero-overhead early return below
+            //   (B) Mid-leap (EnemyLeapElapsed > 0): parabolic interpolation, increment
+            //   (C) Ready to leap (cooldown==0, archetype>0, player within range): trigger
+            // Mid-leap is interruptible by stun (handled by the early-return above) — when
+            // an enemy is stunned mid-leap, the parabola resumes the next non-stun frame,
+            // preserving cast-time CC behavior.
+            int leaperArch = store.EnemyLeaperArchetype[enemyId];
+            if (leaperArch > 0)
+            {
+                float leapElapsed = store.EnemyLeapElapsed[enemyId];
+                if (leapElapsed > 0f)
+                {
+                    // (B) Mid-leap: parabolic interpolation between StartX/Y and TargetX/Y.
+                    // height offset = 4 * peakHeight * (1-t) * t — peaks at t=0.5.
+                    // Y is the "world-up" axis in our coord system (enemies move -Y to advance).
+                    // We treat the parabola as a visual-only height bump that does NOT change
+                    // collision/world Y; only the lerp on (X, Y) advances the body. This
+                    // keeps AoE trigger semantics tied to EnemyLeapTargetX/Y on landing.
+                    float leapDur = store.EnemyLeapDuration[enemyId];
+                    if (leapDur <= 0f) leapDur = 1f; // safety: avoid div-by-zero
+                    float t = leapElapsed / leapDur;
+                    if (t > 1f) t = 1f;
+                    float sx = store.EnemyLeapStartX[enemyId];
+                    float sy = store.EnemyLeapStartY[enemyId];
+                    float tx = store.EnemyLeapTargetX[enemyId];
+                    float ty = store.EnemyLeapTargetY[enemyId];
+                    float newX = sx + (tx - sx) * t;
+                    float newY = sy + (ty - sy) * t;
+                    // Clamp to map bounds
+                    if (newX < 0f) newX = 0f;
+                    if (newX > mapWidthMinusOne) newX = mapWidthMinusOne;
+                    if (newY < 0f) newY = 0f;
+                    store.PositionX[enemyId] = newX;
+                    store.PositionY[enemyId] = newY;
+                    // Increment elapsed. ResolveLeapLanding (serial pass) detects the frame
+                    // where elapsed == duration and applies AoE damage + stun.
+                    store.EnemyLeapElapsed[enemyId] = leapElapsed + 1f;
+                    // Skip normal Y-movement below — we're airborne.
+                    return;
+                }
+                else if (store.EnemyLeapCooldown[enemyId] == 0f)
+                {
+                    // (C) Ready to leap: check trigger condition. We leap if the player is
+                    // within EnemyLeapDistance world units AND the leaper is not too close
+                    // (must be at least half the distance away, so the leap is a "long jump"
+                    // not a body-slam from melee range). This avoids trivial short-range leaps.
+                    if (store.EnemyActive[playerId])
+                    {
+                        float px = _playerX;
+                        float py = store.PositionY[playerId];
+                        float dx = px - x;
+                        float dy = py - y;
+                        float distSq = dx * dx + dy * dy;
+                        float leapDist = store.EnemyLeapDistance[enemyId];
+                        float minDist = leapDist * 0.5f;
+                        if (distSq >= minDist * minDist && distSq <= leapDist * leapDist)
+                        {
+                            // Trigger leap: capture start, compute target, switch action.
+                            store.EnemyLeapStartX[enemyId] = x;
+                            store.EnemyLeapStartY[enemyId] = y;
+                            // Target = direction from current pos toward player at leapDist.
+                            // If distSq < leapDist*leapDist, use player position as target
+                            // (we already passed the min-distance check).
+                            float d = (float)Math.Sqrt(distSq);
+                            if (d > 0.001f)
+                            {
+                                store.EnemyLeapTargetX[enemyId] = x + (dx / d) * leapDist;
+                                store.EnemyLeapTargetY[enemyId] = y + (dy / d) * leapDist;
+                            }
+                            else
+                            {
+                                // Edge case: exactly at player. Land 1 unit behind (toward y+).
+                                store.EnemyLeapTargetX[enemyId] = x;
+                                store.EnemyLeapTargetY[enemyId] = y + 1f;
+                            }
+                            // Clamp target to map bounds
+                            float ttx = store.EnemyLeapTargetX[enemyId];
+                            float tty = store.EnemyLeapTargetY[enemyId];
+                            if (ttx < 0f) ttx = 0f;
+                            if (ttx > mapWidthMinusOne) ttx = mapWidthMinusOne;
+                            if (tty < 0f) tty = 0f;
+                            store.EnemyLeapTargetX[enemyId] = ttx;
+                            store.EnemyLeapTargetY[enemyId] = tty;
+                            store.EnemyLeapElapsed[enemyId] = 1f; // start parabola next frame
+                            // Action enum -> Leaping so the next frame's switch takes the
+                            // leap branch (and skips the trigger condition again).
+                            store.EnemyActionEnum[enemyId] = EnemyActionType.Leaping;
+                            // Skip normal Y-movement on the trigger frame (we just initiated).
+                            return;
+                        }
+                    }
+                    // Cooldown==0 but trigger condition not met: fall through to normal
+                    // movement this frame. EnemyLeapCooldown stays at 0 — we'll retry the
+                    // trigger check next frame until player is in range.
+                }
+                else if (store.EnemyLeapCooldown[enemyId] > 0f)
+                {
+                    // (A) Leaper cooling down. Decrement cooldown; no movement override.
+                    // Standard movement below will still advance the leaper normally.
+                    store.EnemyLeapCooldown[enemyId] -= 1f;
+                }
+            }
+
+            store.PositionY[enemyId] = y + dirEnum * moveSpeed;
+            // Apply lateral X deviation (clamp to map bounds, never overflow)
+            if (devOffsetX != 0f)
+            {
+                float newX = x + devOffsetX;
+                if (newX < 0f) newX = 0f;
+                if (newX > mapWidthMinusOne) newX = mapWidthMinusOne;
+                store.PositionX[enemyId] = newX;
+            }
+            // Update move direction for backstab calculation (default Y-axis movement)
+            // Direction: -1 = toward player (y decreases), +1 = away (y increases)
+            // Store normalized direction based on Y-axis movement
+            if (dirEnum != 0)
+            {
+                store.EnemyMoveDirX[enemyId] = 0f;
+                store.EnemyMoveDirY[enemyId] = (float)-dirEnum; // -1 when moving toward player, +1 when retreating
+            }
+
+            // ── Round 124 — Direction 1: Boss Path Trail AoE trigger ──
+            // After the enemy has finished moving, if it is a boss with trail configured
+            // and is on a path, queue a trail event when the path progress has advanced
+            // by ≥ BossTrailProgressInterval since the last trigger. The event is drained
+            // 轨迹事件在 Update 末尾通过 IBossTrailCollector 统一结算。
+            // Per-enemy cost: 6-7 array reads + a few comparisons — no allocation.
+            if (_bossTrailSystem != null && store.EnemyIsBossTrail[enemyId])
+            {
+                int pathId = store.EnemyPathId[enemyId];
+                if (pathId >= 0)
+                {
+                    int total = _pathfinding != null ? _pathfinding.GetPathWaypointCount(pathId) : 0;
+                    if (total > 0)
+                    {
+                        float progress = (float)store.EnemyPathNodeIndex[enemyId] / total;
+                        if (progress > 1f) progress = 1f;
+                        if (progress < 0f) progress = 0f;
+                        _bossTrailSystem.TryQueueTrail(i,enemyId, progress);
+                    }
+                }
+            }
+        }
+
         public void Update()
         {
             if (_activeEnemyList == null)
@@ -140,619 +761,16 @@ namespace BattleSystemECS.Systems
             var activeEnemyIds = _activeEnemyList;
             _bossTrailSystem?.BeginCollect(activeEnemyIds.Count);
 
-            Parallel.For(0, activeEnemyIds.Count, ParallelOptionsCache.HotPath, i =>
+            int count = activeEnemyIds.Count;
+            if (count <= ParallelOptionsCache.SmallEnemyBatch || Environment.ProcessorCount == 1)
             {
-                _palisadeContactTowerByEnemyIndex[i] = -1;
-                int enemyId = activeEnemyIds[i];
-                if (!store.EnemyActive[enemyId])
-                    return;
-
-                // ── Path Tile Cost (Round 89) — derive per-enemy terrain mults from current node ──
-                // Read the enemy's current target waypoint and look up that node's terrain tag.
-                // If the enemy has no path (EnemyPathId < 0) or no valid node index, mults
-                // default to 1.0f (neutral). This block runs unconditionally for live enemies
-                // so that even stunned/CC'd enemies carry the current path-terrain state for
-                // the DamageResolver site (otherwise damage applied mid-stun would miss
-                // the Snow bonus).
-                int pathNodeIdx = store.EnemyPathNodeIndex[enemyId];
-                int pathTerrain = store.GetPathNodeTerrain(pathNodeIdx);
-                float speedMult = 1f;
-                float dmgMult = 1f;
-                switch (pathTerrain)
-                {
-                    case 1: speedMult = 0.75f; break;        // Slow: -25% speed
-                    case 2: speedMult = 1.25f; break;        // Boost: +25% speed
-                    case 3: dmgMult   = 1.15f; break;        // Snow: +15% dmg taken
-                    case 4: dmgMult   = 1.0f; break;         // Heal tile: handled at kill site (no HP regen mid-path); reserved
-                    case 5: speedMult = 0f; break;           // Wall: stop in place (speed = 0)
-                    default: break;                          // 0 = neutral; other = unknown → no effect
-                }
-                store.EnemyPathTerrainSpeedMult[enemyId] = speedMult;
-                store.EnemyPathTerrainDmgMult[enemyId] = dmgMult;
-
-                // ── Round 121 — Direction 1: Runtime Path Branching ──
-                // When the enemy arrives at a waypoint, check if it's a junction. If so,
-                // re-evaluate which path the enemy should follow (HP-based / tower-density /
-                // type-based) and reset the path segment so movement continues from the new
-                // path's first waypoint. O(1) early-out via _pathfindingHasJunctions.
-                // Round 121 fix: read ex/ey here so the junction helper (CountTowersNearEnemy)
-                // can use them; they are also reused by the palisade block below (no double-read).
-                float ex = store.PositionX[enemyId];
-                float ey = store.PositionY[enemyId];
-                if (_pathfindingHasJunctions)
-                {
-                    int curPath = store.EnemyPathId[enemyId];
-                    int curNode = store.EnemyPathNodeIndex[enemyId];
-                    int segStart = store.EnemyPathSegmentStartIndex[enemyId];
-                    // Trigger condition: enemy is on a path with a valid node index, and either
-                    // it just reached the last node in the segment OR its node index is now
-                    // beyond the segment start (segment closed). Either way the segment is done.
-                    if (curPath >= 0 && curNode >= 0 && curNode > segStart)
-                    {
-                        JunctionDef junc = _pathfinding.GetJunction(curPath, curNode);
-                        if (junc != null)
-                        {
-                            int towerCount = CountTowersNearEnemy(ex, ey, junc.TowerDensityRadius);
-                            bool isBoss = IsBossEnemy(enemyId);
-                            int newPath = global::BattleSystemECS.Content.Contracts.PathNavigationRules.EvaluateJunction(
-                                junc,
-                                store.EnemyHealth[enemyId],
-                                store.EnemyMaxHealth[enemyId],
-                                isBoss,
-                                towerCount);
-                            if (newPath >= 0 && newPath != curPath)
-                            {
-                                // Re-assign to new path; reset segment start so the next
-                                // junction is detected after the new path's first waypoint.
-                                store.EnemyPathId[enemyId] = newPath;
-                                store.EnemyPathNodeIndex[enemyId] = 0;
-                                store.EnemyPathSegmentStartIndex[enemyId] = 0;
-                                // Cached speedMult/dmgMult above were computed for the OLD node,
-                                // which is fine — the enemy is at the junction waypoint, not
-                                // moving toward a new one yet (movement happens further below).
-                            }
-                        }
-                    }
-                }
-
-                // Round 136 — Root CC: rooted enemies cannot MOVE but can still cast + attack.
-                // Decrement BEFORE the stun early-return so root ticks down even while the enemy
-                // is simultaneously stunned (otherwise root would outlast its intended duration
-                // by the length of the stun).
-                if (store.EnemyRootDurationLeft[enemyId] > 0f)
-                {
-                    store.EnemyRootDurationLeft[enemyId] -= 1f;
-                    if (store.EnemyRootDurationLeft[enemyId] <= 0f)
-                    {
-                        store.EnemyRootDurationLeft[enemyId] = 0f;
-                    }
-                }
-
-                // Check stun BEFORE decrement so duration=1 blocks exactly 1 frame (current frame),
-                // then decrements to 0 for next frame.
-                if (store.EnemyStunDurationLeft[enemyId] > 0f)
-                {
-                    // Stunned: skip movement this frame, then decrement.
-                    // After decrement, clear flag if expired.
-                    store.EnemyStunDurationLeft[enemyId] -= 1f;
-                    if (store.EnemyStunDurationLeft[enemyId] <= 0f)
-                    {
-                        store.EnemyStunDurationLeft[enemyId] = 0f;
-                        store.EnemyStunFlag[enemyId] = false;
-                    }
-                    return;  // stunned enemies skip movement
-                }
-
-                // Round 100 — Palisade tower collision check.
-                // O(1) early-out via ActivePalisadeCount: when no palisade towers exist
-                // (the common case in standard tower compositions), skip the entire loop.
-                // For palisade compositions, O(N×T_palisade) per frame — typically <20 palisades.
-                if (store.EnemyIsFlying[enemyId] == false
-                    && _activeTowerList != null
-                    && store.ActivePalisadeCount > 0)
-                {
-                    int towerCount = _activeTowerList.Count;
-                    // Round 121: reuse ex/ey declared at the top of this lambda (path branching
-                    // block) so we don't re-read the same PositionX/Y on every enemy.
-                    int gx = (int)Math.Floor(ex);
-                    int gy = (int)Math.Floor(ey);
-                    for (int t = 0; t < towerCount; t++)
-                    {
-                        int towerId = _activeTowerList[t];
-                        if (!store.TowerActive[towerId] || !store.TowerIsPalisade[towerId]) continue;
-                        int radius = store.PalisadeBlockRadius[towerId];
-                        int tx = (int)Math.Floor(store.PositionX[towerId]);
-                        int ty = (int)Math.Floor(store.PositionY[towerId]);
-                        int ddx = gx - tx; if (ddx < 0) ddx = -ddx;
-                        int ddy = gy - ty; if (ddy < 0) ddy = -ddy;
-                        // Chebyshev distance ≤ radius (covers 3x3 area when radius=1)
-                        if (ddx > radius || ddy > radius) continue;
-                        // CC-immunity check: respect Mask_Stun bit (Round 97)
-                        int immuneMask = store.EnemyCCImmuneMask[enemyId];
-                        if ((immuneMask & (int)CCImmunityConfig.Mask_Stun) != 0) break;
-                        // Apply stun frames; use Math.Max to avoid extending an in-progress stun
-                        float newStun = store.PalisadeStunFrames[towerId];
-                        if (newStun > store.EnemyStunDurationLeft[enemyId])
-                        {
-                            store.EnemyStunDurationLeft[enemyId] = newStun;
-                            store.EnemyStunFlag[enemyId] = true;
-                        }
-                        // 并行阶段只记录本敌人的接触目标，禁止多个敌人对同一塔做共享 RMW。
-                        if (PalisadeConfig.EnemyContactDamageToPalisade > 0f
-                            && store.PalisadeHP[towerId] > 0f)
-                            _palisadeContactTowerByEnemyIndex[i] = towerId;
-                        break;  // one palisade hit per frame is enough
-                    }
-                }
-
-                // Banish check: enemy is removed from the battlefield for N frames.
-                // Decrement timer first (same pattern as Stun), then clear flag if expired.
-                // Banished enemies skip ALL movement logic this frame.
-                if (store.EnemyIsBanished[enemyId])
-                {
-                    store.EnemyBanishDurationLeft[enemyId] -= 1f;
-                    if (store.EnemyBanishDurationLeft[enemyId] <= 0f)
-                    {
-                        store.EnemyBanishDurationLeft[enemyId] = 0f;
-                        store.EnemyIsBanished[enemyId] = false;
-                    }
-                    return;  // banished enemies skip movement
-                }
-
-                // Stagger / Posture check: enemy in forced hard-CC from a full posture bar.
-                // Staggered enemies skip ALL movement and AI this frame. Tick the stagger
-                // timer (clears the flag when duration elapses) and the post-stagger immunity
-                // timer in the helper. The two timers are decoupled: stagger ends first,
-                // then the immunity period runs.
-                if (store.EnemyIsStaggered[enemyId] || store.EnemyStaggerImmuneTimer[enemyId] > 0f)
-                {
-                    store.TickStagger(enemyId, 1f);
-                    if (store.EnemyIsStaggered[enemyId])
-                    {
-                        return;  // staggered enemies skip movement
-                    }
-                    // not staggered but in immunity — fall through to normal movement
-                }
-
-                // Interruptible channeling check: enemies that are mid-channel cannot move this
-                // frame. (DISABLED for perf — channeling will still resolve correctly via
-                // TickCastTimers; the visual "frozen in place" effect is approximated by
-                // zeroing move speed when channeling, handled by SetMoveSpeedToZeroIfChanneling
-                // helper. Re-enable if visual lock-in-place is required.)
-                // if (store.EnemyIsChanneling[enemyId])
-                // {
-                //     return;
-                // }
-
-                // Approximation: zero move speed while channeling so position is unchanged.
-                if (store.EnemyIsChanneling[enemyId])
-                {
-                    // skip the rest of movement (replicates the early return).
-                    // In Parallel.For body, `return` skips to next iteration (equivalent to `continue`).
-                    return;
-                }
-
-                // Decrement slow duration and restore base speed when expired (tower-slow tracking)
-                float dur = store.EnemySlowDurationLeft[enemyId];
-                if (dur > 0f)
-                {
-                    store.EnemySlowDurationLeft[enemyId] = dur - 1f;
-                    if (store.EnemySlowDurationLeft[enemyId] <= 0f)
-                    {
-                        store.EnemySlowDurationLeft[enemyId] = 0f;
-                        store.ClearEnemySlow(enemyId);
-                    }
-                }
-
-                float moveSpeed = store.EnemyMoveSpeed[enemyId];
-                // Round 176 Direction 7 — Siege base-speed multiplier. Applied FIRST so the
-                // structural slowness is multiplicative with all subsequent slow/boost factors
-                // (terrain, root, weather, stack, frost zone, tether, path tile). Default 1.0
-                // = no slow (inert for non-siege enemies — single float multiply, JIT folds).
-                moveSpeed *= store.EnemySiegeSpeedMult[enemyId];
-                // Apply terrain move speed modifier (Mud/Ice slow)
-                moveSpeed *= store.EnemyTerrainMoveSpeedMult[enemyId];
-                // Apply Chrono Tower time dilation (per-enemy, accumulated min across all chrono towers)
-                moveSpeed *= store.EnemyTimeScale[enemyId];
-                // Round 136 — Root CC: zero move speed while rooted so position update is a no-op.
-                // Rooted enemies can still cast + attack (handled by separate systems).
-                if (store.EnemyRootDurationLeft[enemyId] > 0f) moveSpeed = 0f;
-                // Apply weather move speed modifier (Rain/Fog/Storm slow)
-                if (_weather != null)
-                    moveSpeed *= _weather.GetEnemySpeedMultiplier(playerId);
-                // Apply day/night cycle speed modifier
-                if (_dayNight != null)
-                    moveSpeed *= _dayNight.GetEnemySpeedMultiplier(playerId);
-                // Apply tile-stacking penalty (crowding slow from previous frame's stack count).
-                // 1.0 = no slow. < 1.0 = penalized. Defaults to 1.0 (no penalty) for first frame after spawn.
-                moveSpeed *= store.EnemyStackSlowRatio[enemyId];
-                // Apply Frost Zone slow (Round 82 Direction 1) — per-enemy multiplier set
-                // earlier in the frame by FrostZoneSystem. 1.0 = no zone, lower = slower.
-                // Multiplicative with all other slow factors (stacking is intentional:
-                // multiple zone types can each contribute their share of the slow).
-                moveSpeed *= store.EnemyFrostZoneSlowMultiplier[enemyId];
-                // Apply Tether lock-chain slow factor (set by previous frame's ResolveTetherEnforcement).
-                // 1.0 = no slow. 0.5 = 50% speed when chain is over-length. Defaults to 1.0.
-                moveSpeed *= store.EnemyTetherSlowFactor[enemyId];
-                // Apply Path Tile Cost (Round 89) — waypoint-segment terrain mult. Default 1.0
-                // for neutral nodes and off-path enemies. Stacks multiplicatively with the
-                // other slow/boost factors so e.g. Snow+Slow = -25% from both channels.
-                moveSpeed *= store.EnemyPathTerrainSpeedMult[enemyId];
-                if (moveSpeed < 0f) moveSpeed = 0f; // safety clamp
-
-                // ── Free-Roam / Wandering branch (Round 84 Direction 6) ─────────────────
-                // Off-path enemies (EnemyIsFreeRoam = true) ignore both the waypoint system
-                // and the player-direction (dirEnum) branch. Their target is set by
-                // WanderRoamSystem each frame, so here we just normalize the (target - pos)
-                // vector, scale by moveSpeed, and update position. Zero path-movement cost
-                // (no Lure/Pull/Tower scans, no Leap trigger check, no path-deviation
-                // sine/random), keeping the per-frame cost for free-roam enemies at O(1).
-                if (store.EnemyIsFreeRoam[enemyId])
-                {
-                    float wx = store.EnemyWanderTargetX[enemyId];
-                    float wy = store.EnemyWanderTargetY[enemyId];
-                    float curX = store.PositionX[enemyId];
-                    float curY = store.PositionY[enemyId];
-                    float wdx = wx - curX;
-                    float wdy = wy - curY;
-                    float wlen = (float)Math.Sqrt(wdx * wdx + wdy * wdy);
-                    if (wlen > 0.001f)
-                    {
-                        // Normalize then scale by moveSpeed (already has all slow multipliers).
-                        // If we're already within (moveSpeed) of the target, snap to it so we
-                        // don't oscillate around the destination cell.
-                        if (wlen <= moveSpeed)
-                        {
-                            store.PositionX[enemyId] = wx;
-                            store.PositionY[enemyId] = wy;
-                        }
-                        else
-                        {
-                            float invLen = 1f / wlen;
-                            store.PositionX[enemyId] = curX + wdx * invLen * moveSpeed;
-                            store.PositionY[enemyId] = curY + wdy * invLen * moveSpeed;
-                            // Update move-direction so backstab/stealth-aware systems
-                            // (which read EnemyMoveDirX/Y) see a sensible direction.
-                            store.EnemyMoveDirX[enemyId] = wdx * invLen;
-                            store.EnemyMoveDirY[enemyId] = wdy * invLen;
-                        }
-                    }
-                    // Clamp position to map bounds (defensive — WanderRoamSystem clamps
-                    // the *target* but the *current* position can drift if a slow brought
-                    // it within range of the edge in a previous frame).
-                    float clampedX = store.PositionX[enemyId];
-                    if (clampedX < 0f) clampedX = 0f;
-                    if (clampedX > mapWidthMinusOne) clampedX = mapWidthMinusOne;
-                    float clampedY = store.PositionY[enemyId];
-                    if (clampedY < 0f) clampedY = 0f;
-                    if (clampedY > 19f) clampedY = 19f; // map height = 20
-                    store.PositionX[enemyId] = clampedX;
-                    store.PositionY[enemyId] = clampedY;
-                    return; // skip path-following / enum-switch branches below
-                }
-
-                // Enum-based action dispatch — O(1) per enemy, no string comparison
-                EnemyActionType actionEnum = store.GetEnemyActionEnum(enemyId);
-
-                float x = store.PositionX[enemyId];
-                float y = store.PositionY[enemyId];
-
-                // Waypoint-based movement: if enemy has an assigned path, follow waypoints
-                if (store.EnemyPathId[enemyId] >= 0 && _pathfinding != null)
-                {
-                    // Waypoint-following mode: move toward current target waypoint
-                    var (dx, dy) = _pathfinding.GetDirectionToNextNode(enemyId);
-                    // Use normalized direction × moveSpeed for consistent traversal speed
-                    x += dx * moveSpeed;
-                    y += dy * moveSpeed;
-
-                    // Lure / bait: scan active towers and apply a soft steering offset toward
-                    // any tower whose Lure zone encloses this enemy. Differs from Pull (which
-                    // is positional force) — Lure adds a velocity bias, allowing the enemy to
-                    // escape if the lure weakens (e.g. tower destroyed, radius=0). Linear
-                    // proximity: full strength at center, 0 at rim. Default 0/0 = no-op
-                    // (loop body's first branch is skipped on hot path).
-                    var towerIds = store.ActiveTowerIds;
-                    int tCount = towerIds.Count;
-                    for (int t = 0; t < tCount; t++)
-                    {
-                        int tid = towerIds[t];
-                        if (!store.TowerActive[tid]) continue;
-                        float lureR = store.TowerLureRadius[tid];
-                        if (lureR <= 0f) continue;
-                        float lureS = store.TowerLureStrength[tid];
-                        if (lureS <= 0f) continue;
-                        float tx = store.PositionX[tid];
-                        float ty = store.PositionY[tid];
-                        float ddx = tx - x;
-                        float ddy = ty - y;
-                        float dSq = ddx * ddx + ddy * ddy;
-                        if (dSq > lureR * lureR) continue;
-                        // Inside zone: apply linear proximity-scaled bias toward tower.
-                        // dist near 0 → full strength; dist near radius → near 0.
-                        float d = (float)Math.Sqrt(dSq);
-                        float scale = (d > 0.001f) ? (1f - d / lureR) : 1f;
-                        if (d > 0.001f)
-                        {
-                            x += (ddx / d) * lureS * scale;
-                            y += (ddy / d) * lureS * scale;
-                        }
-                        else
-                        {
-                            // At exact center: nudge by fixed bias in default direction (+x)
-                            // — small enough to not break waypoint logic but visible.
-                            x += lureS * scale;
-                        }
-                    }
-
-                    // Clamp to map bounds
-                    if (x < 0f) x = 0f;
-                    if (x > mapWidthMinusOne) x = mapWidthMinusOne;
-
-                    store.PositionX[enemyId] = x;
-                    store.PositionY[enemyId] = y;
-                    // Update move direction for backstab calculation (waypoint-following enemy)
-                    // Normalize dx/dy only if non-zero; otherwise keep existing direction
-                    float len = (float)Math.Sqrt(dx * dx + dy * dy);
-                    if (len > 0.001f)
-                    {
-                        store.EnemyMoveDirX[enemyId] = dx / len;
-                        store.EnemyMoveDirY[enemyId] = dy / len;
-                    }
-                    return; // waypoint movement replaces enum-based movement
-                }
-
-                // Default: move toward player (direction = -1, toward y=0)
-                int dirEnum = -1;
-
-// Aggro Leash: if this enemy has BOTH AggroRange and LeashRange configured, switch into
-                // leashed chase when within AggroRange of the player base. While leashed, hold
-                // position (early return) instead of advancing. If the player moves beyond
-                // LeashRange, disengage and resume normal path-follow.
-                // Both ranges must be > 0 — partial config (only AggroRange set) is treated as
-                // "opt-out" to avoid oscillation: without a LeashRange the enemy would re-leash
-                // every frame after the same-frame auto-disengage, halving forward progress.
-                float aggroRange = store.EnemyAggroRange[enemyId];
-                float leashRange = store.EnemyLeashRange[enemyId];
-                if (aggroRange > 0f && leashRange > 0f && store.EnemyActive[playerId])
-                {
-                    float dpx = store.PositionX[playerId];
-                    float dpy = store.PositionY[playerId];
-                    float distSq = (x - dpx) * (x - dpx) + (y - dpy) * (y - dpy);
-                    if (!store.EnemyIsLeashed[enemyId])
-                    {
-                        // Outside aggro range: normal path-follow behavior (default -1 Y).
-                        // Within aggro range: capture return point and enter leashed state.
-                        if (distSq <= aggroRange * aggroRange)
-                        {
-                            store.EnemyLeashReturnX[enemyId] = x;
-                            store.EnemyLeashReturnY[enemyId] = y;
-                            store.EnemyIsLeashed[enemyId] = true;
-                        }
-                    }
-                    else if (distSq > leashRange * leashRange)
-                    {
-                        // Already leashed and player moved beyond LeashRange: disengage,
-                        // resume normal path-follow from current position next frame.
-                        store.EnemyIsLeashed[enemyId] = false;
-                    }
-                    if (store.EnemyIsLeashed[enemyId])
-                    {
-                        // Leashed: hold position (no forward Y movement toward player).
-                        // Towers can still target/attack the enemy; only path advance is paused.
-                        return;
-                    }
-                }
-
-switch (actionEnum)
-                {
-                    case EnemyActionType.Retreat:
-                        dirEnum = 1;
-                        break;
-
-                    case EnemyActionType.Dodge:
-                        // X-axis lateral dodge is handled inline in EnemyAISystem (serial).
-                        // Here we still apply forward Y movement toward player.
-                        break;
-
-                    case EnemyActionType.Taunt:
-                        // Taunt: attack the forced target instead of moving.
-                        // Skip movement this frame. TowerAttackSystem handles the taunt target attack.
-                        dirEnum = 0; // zero movement
-                        break;
-
-                    case EnemyActionType.Charm:
-                        // Charm: attack nearest enemy instead of moving.
-                        // Skip movement this frame. Find nearest enemy and attack it.
-                        dirEnum = 0;
-                        break;
-
-                    case EnemyActionType.Leaping:
-                        // Leap / Jump Attack: skip normal pathing. MovementSystem has a
-                        // dedicated ResolveLeapLanding() serial pass that ticks the parabola
-                        // and applies landing AoE. We mark dirEnum=0 and let the dedicated
-                        // branch below handle position interpolation.
-                        dirEnum = 0;
-                        break;
-
-                    default:
-                        // Default: move toward player (direction = -1, toward y=0)
-                        break;
-                }
-
-                // Path-deviation (lateral X drift): per-enemy sine or random offset.
-                // Type 0 = none (default, deterministic Y-axis). Type 1 = sine (smooth wave).
-                // Type 2 = random per turn. Amplitude = max |X offset| in world units.
-                int devType = store.EnemyPathDeviationType[enemyId];
-                float devOffsetX = 0f;
-                if (devType == 1)
-                {
-                    // Sine: amplitude * sin(turn * freq + phase)
-                    float devAmp = store.EnemyPathDeviationAmplitude[enemyId];
-                    float devPhase = store.EnemyPathDeviationPhase[enemyId];
-                    if (devAmp > 0f)
-                        devOffsetX = devAmp * (float)Math.Sin(_turn * PATH_DEV_SINE_FREQ + devPhase);
-                }
-                else if (devType == 2)
-                {
-                    // Random: deterministic per-turn jitter using (seed XOR turn) hash.
-                    float devAmp = store.EnemyPathDeviationAmplitude[enemyId];
-                    int devSeed = store.EnemyPathDeviationSeed[enemyId];
-                    if (devAmp > 0f)
-                    {
-                        // Cheap xorshift-like hash, maps to [-1, 1].
-                        int h = (devSeed * 1103515245 + _turn * 12345 + 1013904223) | 0;
-                        h ^= h << 13; h ^= h >> 17; h ^= h << 5;
-                        float unit = ((h & 0x7FFFFFFF) / (float)0x7FFFFFFF) * 2f - 1f;
-                        devOffsetX = devAmp * unit;
-                    }
-                }
-
-                // ── Leap / Jump Attack inline handling ────────────────────────────
-                // Three sub-states:
-                //   (A) NOT a leaper (EnemyLeapCooldown < 0): zero-overhead early return below
-                //   (B) Mid-leap (EnemyLeapElapsed > 0): parabolic interpolation, increment
-                //   (C) Ready to leap (cooldown==0, archetype>0, player within range): trigger
-                // Mid-leap is interruptible by stun (handled by the early-return above) — when
-                // an enemy is stunned mid-leap, the parabola resumes the next non-stun frame,
-                // preserving cast-time CC behavior.
-                int leaperArch = store.EnemyLeaperArchetype[enemyId];
-                if (leaperArch > 0)
-                {
-                    float leapElapsed = store.EnemyLeapElapsed[enemyId];
-                    if (leapElapsed > 0f)
-                    {
-                        // (B) Mid-leap: parabolic interpolation between StartX/Y and TargetX/Y.
-                        // height offset = 4 * peakHeight * (1-t) * t — peaks at t=0.5.
-                        // Y is the "world-up" axis in our coord system (enemies move -Y to advance).
-                        // We treat the parabola as a visual-only height bump that does NOT change
-                        // collision/world Y; only the lerp on (X, Y) advances the body. This
-                        // keeps AoE trigger semantics tied to EnemyLeapTargetX/Y on landing.
-                        float leapDur = store.EnemyLeapDuration[enemyId];
-                        if (leapDur <= 0f) leapDur = 1f; // safety: avoid div-by-zero
-                        float t = leapElapsed / leapDur;
-                        if (t > 1f) t = 1f;
-                        float sx = store.EnemyLeapStartX[enemyId];
-                        float sy = store.EnemyLeapStartY[enemyId];
-                        float tx = store.EnemyLeapTargetX[enemyId];
-                        float ty = store.EnemyLeapTargetY[enemyId];
-                        float newX = sx + (tx - sx) * t;
-                        float newY = sy + (ty - sy) * t;
-                        // Clamp to map bounds
-                        if (newX < 0f) newX = 0f;
-                        if (newX > mapWidthMinusOne) newX = mapWidthMinusOne;
-                        if (newY < 0f) newY = 0f;
-                        store.PositionX[enemyId] = newX;
-                        store.PositionY[enemyId] = newY;
-                        // Increment elapsed. ResolveLeapLanding (serial pass) detects the frame
-                        // where elapsed == duration and applies AoE damage + stun.
-                        store.EnemyLeapElapsed[enemyId] = leapElapsed + 1f;
-                        // Skip normal Y-movement below — we're airborne.
-                        return;
-                    }
-                    else if (store.EnemyLeapCooldown[enemyId] == 0f)
-                    {
-                        // (C) Ready to leap: check trigger condition. We leap if the player is
-                        // within EnemyLeapDistance world units AND the leaper is not too close
-                        // (must be at least half the distance away, so the leap is a "long jump"
-                        // not a body-slam from melee range). This avoids trivial short-range leaps.
-                        if (store.EnemyActive[playerId])
-                        {
-                            float px = _playerX;
-                            float py = store.PositionY[playerId];
-                            float dx = px - x;
-                            float dy = py - y;
-                            float distSq = dx * dx + dy * dy;
-                            float leapDist = store.EnemyLeapDistance[enemyId];
-                            float minDist = leapDist * 0.5f;
-                            if (distSq >= minDist * minDist && distSq <= leapDist * leapDist)
-                            {
-                                // Trigger leap: capture start, compute target, switch action.
-                                store.EnemyLeapStartX[enemyId] = x;
-                                store.EnemyLeapStartY[enemyId] = y;
-                                // Target = direction from current pos toward player at leapDist.
-                                // If distSq < leapDist*leapDist, use player position as target
-                                // (we already passed the min-distance check).
-                                float d = (float)Math.Sqrt(distSq);
-                                if (d > 0.001f)
-                                {
-                                    store.EnemyLeapTargetX[enemyId] = x + (dx / d) * leapDist;
-                                    store.EnemyLeapTargetY[enemyId] = y + (dy / d) * leapDist;
-                                }
-                                else
-                                {
-                                    // Edge case: exactly at player. Land 1 unit behind (toward y+).
-                                    store.EnemyLeapTargetX[enemyId] = x;
-                                    store.EnemyLeapTargetY[enemyId] = y + 1f;
-                                }
-                                // Clamp target to map bounds
-                                float ttx = store.EnemyLeapTargetX[enemyId];
-                                float tty = store.EnemyLeapTargetY[enemyId];
-                                if (ttx < 0f) ttx = 0f;
-                                if (ttx > mapWidthMinusOne) ttx = mapWidthMinusOne;
-                                if (tty < 0f) tty = 0f;
-                                store.EnemyLeapTargetX[enemyId] = ttx;
-                                store.EnemyLeapTargetY[enemyId] = tty;
-                                store.EnemyLeapElapsed[enemyId] = 1f; // start parabola next frame
-                                // Action enum -> Leaping so the next frame's switch takes the
-                                // leap branch (and skips the trigger condition again).
-                                store.EnemyActionEnum[enemyId] = EnemyActionType.Leaping;
-                                // Skip normal Y-movement on the trigger frame (we just initiated).
-                                return;
-                            }
-                        }
-                        // Cooldown==0 but trigger condition not met: fall through to normal
-                        // movement this frame. EnemyLeapCooldown stays at 0 — we'll retry the
-                        // trigger check next frame until player is in range.
-                    }
-                    else if (store.EnemyLeapCooldown[enemyId] > 0f)
-                    {
-                        // (A) Leaper cooling down. Decrement cooldown; no movement override.
-                        // Standard movement below will still advance the leaper normally.
-                        store.EnemyLeapCooldown[enemyId] -= 1f;
-                    }
-                }
-
-                store.PositionY[enemyId] = y + dirEnum * moveSpeed;
-                // Apply lateral X deviation (clamp to map bounds, never overflow)
-                if (devOffsetX != 0f)
-                {
-                    float newX = x + devOffsetX;
-                    if (newX < 0f) newX = 0f;
-                    if (newX > mapWidthMinusOne) newX = mapWidthMinusOne;
-                    store.PositionX[enemyId] = newX;
-                }
-                // Update move direction for backstab calculation (default Y-axis movement)
-                // Direction: -1 = toward player (y decreases), +1 = away (y increases)
-                // Store normalized direction based on Y-axis movement
-                if (dirEnum != 0)
-                {
-                    store.EnemyMoveDirX[enemyId] = 0f;
-                    store.EnemyMoveDirY[enemyId] = (float)-dirEnum; // -1 when moving toward player, +1 when retreating
-                }
-
-                // ── Round 124 — Direction 1: Boss Path Trail AoE trigger ──
-                // After the enemy has finished moving, if it is a boss with trail configured
-                // and is on a path, queue a trail event when the path progress has advanced
-                // by ≥ BossTrailProgressInterval since the last trigger. The event is drained
-                // 轨迹事件在 Update 末尾通过 IBossTrailCollector 统一结算。
-                // Per-enemy cost: 6-7 array reads + a few comparisons — no allocation.
-                if (_bossTrailSystem != null && store.EnemyIsBossTrail[enemyId])
-                {
-                    int pathId = store.EnemyPathId[enemyId];
-                    if (pathId >= 0)
-                    {
-                        int total = _pathfinding != null ? _pathfinding.GetPathWaypointCount(pathId) : 0;
-                        if (total > 0)
-                        {
-                            float progress = (float)store.EnemyPathNodeIndex[enemyId] / total;
-                            if (progress > 1f) progress = 1f;
-                            if (progress < 0f) progress = 0f;
-                            _bossTrailSystem.TryQueueTrail(i,enemyId, progress);
-                        }
-                    }
-                }
-            });
+                for (int i = 0; i < count; i++)
+                    MoveSlot(activeEnemyIds, i);
+            }
+            else
+            {
+                RunMoveSlotParallel(activeEnemyIds, count);
+            }
 
             // ── Serial pass: tile-stacking penalty ──
             // Count how many enemies share each cell using the *just-moved* positions.
@@ -877,16 +895,20 @@ switch (actionEnum)
                 if (key < minKey) minKey = key;
                 if (key > maxKey) maxKey = key;
             }
+            int touchedCount = 0;
             bool dense = minKey <= maxKey && maxKey - minKey < Math.Max(StackDenseMinSpan, 4L * count);
             if (dense)
             {
                 int span = (int)(maxKey - minKey + 1);
                 if (_stackDenseCounts.Length < span) _stackDenseCounts = new int[Math.Max(span, _stackDenseCounts.Length * 2)];
-                Array.Clear(_stackDenseCounts, 0, span);
+                if (_stackTouchedSlots.Length < count)
+                    _stackTouchedSlots = new int[Math.Max(count, _stackTouchedSlots.Length * 2)];
                 for (int i = 0; i < count; i++)
                 {
                     if (!store.EnemyActive[_activeEnemyList[i]]) continue;
-                    _stackDenseCounts[_stackKeys[i] - minKey]++;
+                    int slot = (int)(_stackKeys[i] - minKey);
+                    if (_stackDenseCounts[slot]++ == 0)
+                        _stackTouchedSlots[touchedCount++] = slot;
                 }
             }
             else
@@ -926,6 +948,9 @@ switch (actionEnum)
                     store.EnemyStackSlowRatio[eid] = 1f;
                 }
             }
+            // The dense scratch is zero on entry, even when the key range shifts.
+            for (int i = 0; i < touchedCount; i++)
+                _stackDenseCounts[_stackTouchedSlots[i]] = 0;
         }
 
         /// <summary>

@@ -23,6 +23,7 @@ namespace BattleSystemECS.Tests.Mechanisms.World
 
             Assert.Equal(10f, Store.GetPlayerGold(playerId));
             Assert.False(Store.PickupActive[0]);
+            Assert.True(Renderer.HasLogContaining("[PICKUP] GoldPile collected"));
         }
     }
 }

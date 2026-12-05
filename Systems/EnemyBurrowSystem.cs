@@ -35,6 +35,77 @@ namespace BattleSystemECS.Systems
             // No per-turn cache needed — direct array access
         }
 
+        private void RunUpdateBurrowSlotParallel(System.Collections.Generic.List<int> activeEnemyIds, int count)
+        {
+            Parallel.For(0, count, ParallelOptionsCache.HotPath,
+                i => UpdateBurrowSlot(activeEnemyIds, i));
+        }
+
+        private void UpdateBurrowSlot(System.Collections.Generic.List<int> activeEnemyIds, int i)
+        {
+            int enemyId = activeEnemyIds[i];
+            if (!store.EnemyActive[enemyId])
+                return;
+
+            // Skip non-burrowable enemies
+            float cooldown = store.EnemyBurrowCooldown[enemyId];
+            if (cooldown < 0f) // -1 means cannot burrow
+                return;
+
+            bool isBurrowed = store.EnemyIsBurrowed[enemyId];
+            float burrowTimer = store.EnemyBurrowTimer[enemyId];
+
+            if (isBurrowed)
+            {
+                // === 钻地状态：递减钻地计时器 ===
+                burrowTimer -= 1f;
+                store.EnemyBurrowTimer[enemyId] = burrowTimer;
+
+                if (burrowTimer <= 0f)
+                {
+                    // 计时结束 → 触发出土
+                    isBurrowed = false;
+                    store.EnemyIsBurrowed[enemyId] = false;
+                    store.EnemyBurrowTimer[enemyId] = 0f;
+                    store.SetEnemyActionEnum(enemyId, EnemyActionType.Emerge);
+
+                    // Reset cooldown to ref value (starts counting down next frame)
+                    float cdRef = store.EnemyBurrowCooldownRef[enemyId];
+                    store.EnemyBurrowCooldown[enemyId] = cdRef;
+
+                    // 收集出土 AoE 事件（出土伤害非0时）
+                    float emergeDmg = store.EnemyBurrowEmergeDamage[enemyId];
+                    if (emergeDmg > 0f)
+                    {
+                        float radius = store.EnemyBurrowRadius[enemyId];
+                        _emergeAoeEvents[i]=new EmergeAoeEvent(enemyId,emergeDmg,radius);
+                        _hasEmergeAoeEvent[i]=true;
+                    }
+                }
+                else
+                {
+                    // 仍在钻地：保持 Burrow 动作（地下移动在下面处理）
+                    store.SetEnemyActionEnum(enemyId, EnemyActionType.Burrow);
+                }
+            }
+            else
+            {
+                // === 非钻地状态：检查是否需要触发钻地 ===
+                // 冷却递减（冷却 > 0 时不能钻地）
+                if (cooldown > 0f)
+                {
+                    store.EnemyBurrowCooldown[enemyId] = cooldown - 1f;
+                }
+                else if (cooldown == 0f)
+                {
+                    // cooldown == 0 且 CanBurrow == true → 可以钻地
+                    // 出土后 cooldown 重置为某个大正数，此处已清零表示可以再次钻地
+                    // 实际钻地触发由行为树/AI 系统决定，此处只处理冷却
+                    // 什么都不做，等待 AI 设置动作
+                }
+            }
+        }
+
         /// <summary>
         /// 每帧调用：递减钻地计时器、管理状态转换、收集出土 AoE 事件。
         /// </summary>
@@ -46,70 +117,15 @@ namespace BattleSystemECS.Systems
             Array.Clear(_hasEmergeAoeEvent,0,count);
             _emergeCollectCount=count;
 
-            Parallel.For(0, count, ParallelOptionsCache.HotPath, i =>
+            if (count <= ParallelOptionsCache.SmallEnemyBatch || Environment.ProcessorCount == 1)
             {
-                int enemyId = activeEnemyIds[i];
-                if (!store.EnemyActive[enemyId])
-                    return;
-
-                // Skip non-burrowable enemies
-                float cooldown = store.EnemyBurrowCooldown[enemyId];
-                if (cooldown < 0f) // -1 means cannot burrow
-                    return;
-
-                bool isBurrowed = store.EnemyIsBurrowed[enemyId];
-                float burrowTimer = store.EnemyBurrowTimer[enemyId];
-
-                if (isBurrowed)
-                {
-                    // === 钻地状态：递减钻地计时器 ===
-                    burrowTimer -= 1f;
-                    store.EnemyBurrowTimer[enemyId] = burrowTimer;
-
-                    if (burrowTimer <= 0f)
-                    {
-                        // 计时结束 → 触发出土
-                        isBurrowed = false;
-                        store.EnemyIsBurrowed[enemyId] = false;
-                        store.EnemyBurrowTimer[enemyId] = 0f;
-                        store.SetEnemyActionEnum(enemyId, EnemyActionType.Emerge);
-
-                        // Reset cooldown to ref value (starts counting down next frame)
-                        float cdRef = store.EnemyBurrowCooldownRef[enemyId];
-                        store.EnemyBurrowCooldown[enemyId] = cdRef;
-
-                        // 收集出土 AoE 事件（出土伤害非0时）
-                        float emergeDmg = store.EnemyBurrowEmergeDamage[enemyId];
-                        if (emergeDmg > 0f)
-                        {
-                            float radius = store.EnemyBurrowRadius[enemyId];
-                            _emergeAoeEvents[i]=new EmergeAoeEvent(enemyId,emergeDmg,radius);
-                            _hasEmergeAoeEvent[i]=true;
-                        }
-                    }
-                    else
-                    {
-                        // 仍在钻地：保持 Burrow 动作（地下移动在下面处理）
-                        store.SetEnemyActionEnum(enemyId, EnemyActionType.Burrow);
-                    }
-                }
-                else
-                {
-                    // === 非钻地状态：检查是否需要触发钻地 ===
-                    // 冷却递减（冷却 > 0 时不能钻地）
-                    if (cooldown > 0f)
-                    {
-                        store.EnemyBurrowCooldown[enemyId] = cooldown - 1f;
-                    }
-                    else if (cooldown == 0f)
-                    {
-                        // cooldown == 0 且 CanBurrow == true → 可以钻地
-                        // 出土后 cooldown 重置为某个大正数，此处已清零表示可以再次钻地
-                        // 实际钻地触发由行为树/AI 系统决定，此处只处理冷却
-                        // 什么都不做，等待 AI 设置动作
-                    }
-                }
-            });
+                for (int i = 0; i < count; i++)
+                    UpdateBurrowSlot(activeEnemyIds, i);
+            }
+            else
+            {
+                RunUpdateBurrowSlotParallel(activeEnemyIds, count);
+            }
         }
 
         /// <summary>
