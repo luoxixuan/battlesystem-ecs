@@ -27,13 +27,10 @@ namespace BattleSystemECS.Systems
         private global::BattleSystemECS.Content.Contracts.IHitShieldResolver _hitShieldSystem; // 次数盾结算
         private global::BattleSystemECS.Content.Contracts.IDodgeResolver _enemyStrafeSystem; // 闪避结算
         private global::BattleSystemECS.Content.Contracts.IDesperationView _desperationSystem; // 背水加成视图
-        // Round 143 Direction 1 — Tower-vs-Enemy type effectiveness matrix.
-        // Optional injection; null disables the feature (multiplier = 1.0).
-        // Lookups are O(1) Dictionary<string,float> with composite "<int>|<string>" key.
-        private GameConfig _gameConfig;
-        // Cached hot-path flag — bypass the lookup entirely when the matrix is empty
-        // (the file was missing or had no entries). Saves the string-allocation per hit
-        // in the common case where designers haven't configured effectiveness yet.
+        // Legacy config keys are split once into a table indexed by tower and enemy type.
+        private Dictionary<int, Dictionary<string, float>> _effectivenessByTower;
+        // Preserve legacy lookup for nonstandard comparers that may compare inter-key boundaries.
+        private Dictionary<string, float> _customComparerEffectiveness;
         private bool _hasEffectiveness;
         // Round 174 Direction 4 — Backstab master switch (cached at SetGameConfig time so
         // the hot path doesn't re-read the config object on every attack). When false, the
@@ -297,10 +294,15 @@ namespace BattleSystemECS.Systems
         /// </summary>
         public void SetGameConfig(GameConfig config)
         {
-            _gameConfig = config;
-            _hasEffectiveness = config != null
-                && config.TowerEffectivenessMatrix != null
-                && config.TowerEffectivenessMatrix.Count > 0;
+            var matrix = config?.TowerEffectivenessMatrix;
+            var comparer = matrix?.Comparer;
+            bool customComparer = comparer != null
+                && !ReferenceEquals(comparer, EqualityComparer<string>.Default)
+                && !ReferenceEquals(comparer, StringComparer.Ordinal)
+                && !ReferenceEquals(comparer, StringComparer.OrdinalIgnoreCase);
+            _customComparerEffectiveness = customComparer && matrix.Count > 0 ? matrix : null;
+            _effectivenessByTower = customComparer ? null : CompileEffectivenessMatrix(matrix);
+            _hasEffectiveness = _effectivenessByTower != null || _customComparerEffectiveness != null;
             // Round 174 Direction 4 — cache the backstab master switch. When the
             // BackstabConfig is missing or disabled, the hot path skips the entire
             // backstab block, including the two float reads.
@@ -352,22 +354,43 @@ namespace BattleSystemECS.Systems
         }
 
         /// <summary>
-        /// Round 143 Direction 1 — Compute the effectiveness multiplier for a tower attacking
-        /// a given enemy. Returns 1.0 (no change) when the matrix is empty / entry is missing.
-        /// Hot path: O(1) dictionary lookup, single string allocation per call (kept on the
-        /// stack-path side via the string.Concat overload; no LINQ, no boxing).
+        /// Match the legacy composite keys on config injection, not per attack.
+        /// Keys may contain a pipe in the enemy name; only the first pipe separates the tower.
+        /// Re-inject the config to publish new effectiveness values after a config reload.
         /// </summary>
+        private static Dictionary<int, Dictionary<string, float>> CompileEffectivenessMatrix(Dictionary<string, float> matrix)
+        {
+            if (matrix == null || matrix.Count == 0) return null;
+            var result = new Dictionary<int, Dictionary<string, float>>();
+            foreach (var entry in matrix)
+            {
+                int separator = entry.Key.IndexOf('|');
+                if (separator <= 0 || separator == entry.Key.Length - 1) continue;
+                string towerKey = entry.Key.Substring(0, separator);
+                if (!int.TryParse(towerKey, out int tower) || tower.ToString() != towerKey) continue;
+                if (!result.TryGetValue(tower, out var row))
+                    result.Add(tower, row = new Dictionary<string, float>(matrix.Comparer));
+                row[entry.Key.Substring(separator + 1)] = entry.Value;
+            }
+            return result.Count == 0 ? null : result;
+        }
+
         private float GetEffectivenessMultiplier(int towerTypeIndex, int enemyId)
         {
-            if (!_hasEffectiveness || _gameConfig == null) return 1.0f;
             if ((uint)enemyId >= ComponentStore.MAX_ENTITIES) return 1.0f;
-            string enemyType = store.GetEnemyTypeName(enemyId);
-            if (string.IsNullOrEmpty(enemyType)) return 1.0f;
-            // Build composite key without string.Format to avoid culture / boxing overhead.
-            // We use the simple "+" concat — both operands are small (int + short string).
-            string key = towerTypeIndex.ToString() + "|" + enemyType;
-            if (_gameConfig.TowerEffectivenessMatrix.TryGetValue(key, out float mult)) return mult;
-            return 1.0f;
+            var table = _effectivenessByTower;
+            if (table != null)
+            {
+                if (!table.TryGetValue(towerTypeIndex, out var row)) return 1.0f;
+                string enemyType = store.GetEnemyTypeName(enemyId);
+                return !string.IsNullOrEmpty(enemyType) && row.TryGetValue(enemyType, out float mult) ? mult : 1.0f;
+            }
+            var customMatrix = _customComparerEffectiveness;
+            if (customMatrix == null) return 1.0f;
+            string customEnemyType = store.GetEnemyTypeName(enemyId);
+            return !string.IsNullOrEmpty(customEnemyType)
+                && customMatrix.TryGetValue(towerTypeIndex.ToString() + "|" + customEnemyType, out float customMultiplier)
+                ? customMultiplier : 1.0f;
         }
 
         /// <summary>
@@ -1217,10 +1240,8 @@ namespace BattleSystemECS.Systems
                     // ── Round 143 Direction 1: Tower-vs-enemy type effectiveness multiplier ──
                     // Applied AFTER armor / resist / ramp / falloff / wave / synergy / weather
                     // math, so effectiveness stacks multiplicatively with those modifiers and
-                    // doesn't get washed out by them. The composite-key dictionary lookup is
-                    // O(1); the only allocation is the int→string + concat per hit. When the
-                    // matrix is empty (_hasEffectiveness = false), the call short-circuits and
-                    // returns 1.0 with no allocation — the common case for benchmarks / first-run.
+                    // doesn't get washed out by them. The production matrix is compiled
+                    // at config injection, so the hit path doesn't construct a string key.
                     if (_hasEffectiveness)
                     {
                         float effMult = GetEffectivenessMultiplier((int)towerType, bestTarget);
@@ -2985,14 +3006,8 @@ namespace BattleSystemECS.Systems
         /// </summary>
         private void PublishTowerHitEvent(int enemyId, int towerId, float damage, bool isCrit)
         {
-            var hitPayload = new EnemyHitEvent
-            {
-                EnemyId = enemyId,
-                AttackerId = towerId,
-                AttackerKind = 1, // tower attack
-                Damage = damage,
-                IsCrit = isCrit
-            };
+            if (!_eventBus.EnemyHit.HasSubscribers && (!isCrit || !_eventBus.EnemyCrit.HasSubscribers)) return;
+            var hitPayload = new EnemyHitEvent(enemyId, towerId, 1, damage, isCrit);
             _eventBus.EnemyHit.Publish(hitPayload);
             if (isCrit)
             {

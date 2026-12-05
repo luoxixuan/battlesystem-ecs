@@ -48,6 +48,9 @@ namespace BattleSystemECS.Core
             _handlers?.Invoke(payload);
         }
 
+        /// <summary>Whether constructing a payload is needed; does not allocate.</summary>
+        public bool HasSubscribers => _handlers != null;
+
         /// <summary>Number of subscribers (diagnostics / tests only).</summary>
         public int SubscriberCount => _handlers?.GetInvocationList().Length ?? 0;
 

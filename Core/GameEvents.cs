@@ -38,13 +38,22 @@ namespace BattleSystemECS.Core
     //
     // AttackerKind: 0 = player attack, 1 = tower attack. TowerId is only valid
     // when AttackerKind == 1; PlayerId is only valid when AttackerKind == 0.
-    public class EnemyHitEvent
+    public readonly struct EnemyHitEvent
     {
-        public int EnemyId;
-        public int AttackerId;       // playerId (AttackerKind=0) or towerId (AttackerKind=1)
-        public byte AttackerKind;    // 0=player, 1=tower
-        public float Damage;         // raw damage applied (post-resistance, pre-cap)
-        public bool IsCrit;          // true if the hit rolled as a critical strike
+        public readonly int EnemyId;
+        public readonly int AttackerId;       // playerId (AttackerKind=0) or towerId (AttackerKind=1)
+        public readonly byte AttackerKind;    // 0=player, 1=tower
+        public readonly float Damage;         // raw damage applied (post-resistance, pre-cap)
+        public readonly bool IsCrit;          // true if the hit rolled as a critical strike
+
+        public EnemyHitEvent(int enemyId, int attackerId, byte attackerKind, float damage, bool isCrit)
+        {
+            EnemyId = enemyId;
+            AttackerId = attackerId;
+            AttackerKind = attackerKind;
+            Damage = damage;
+            IsCrit = isCrit;
+        }
     }
 
     // BossPhaseChanged event DTO (Round 129 Direction 2). Published by EnemyAISystem

@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -247,7 +248,25 @@ namespace BattleSystemECS.Core
             return GetTerrain((int)worldX, (int)worldY);
         }
 
-        private readonly ConcurrentStack<int> freeEntityIds = new ConcurrentStack<int>();
+        // Preserve LIFO reuse and thread safety without allocating a linked node per kill.
+        private readonly object _freeEntityIdsSync = new object();
+        private readonly Stack<int> _freeEntityIds = new Stack<int>(1024);
+        private int _freeEntityCount;
+
+        private bool TryPopFreeEntityId(out int entityId)
+        {
+            lock (_freeEntityIdsSync)
+            {
+                if (_freeEntityIds.Count != 0)
+                {
+                    entityId = _freeEntityIds.Pop();
+                    Volatile.Write(ref _freeEntityCount, _freeEntityIds.Count);
+                    return true;
+                }
+            }
+            entityId = -1;
+            return false;
+        }
         private readonly Dictionary<int, string> entityNames = new Dictionary<int, string>();
         private readonly object entityNamesLock = new object(); // H-1: thread-safe access to entityNames
         private readonly int[] _entityNameVersions = new int[MAX_ENTITIES];
@@ -529,13 +548,33 @@ namespace BattleSystemECS.Core
             int readIdx = _towerKillQueueIdx;
             int writeIdx = 1 - _towerKillQueueIdx;
             _towerKillQueueIdx = writeIdx;
-            Exception callbackFailure = null;
-            foreach (var (enemyId, playerId, towerId) in _towerKillQueue[readIdx])
+            var queue = _towerKillQueue[readIdx];
+            if (queue.IsEmpty) return;
+            if (Volatile.Read(ref _towerKillSubscribers).Length == 0)
             {
-                try { NotifyTowerKillSubscribers(enemyId, playerId, towerId); }
-                catch (Exception ex) { if (callbackFailure == null) callbackFailure = ex; }
+                queue.Clear();
+                return;
             }
-            _towerKillQueue[readIdx].Clear();
+
+            // Parallel producers have joined before this drain, and callbacks enqueue
+            // to the other bag. CopyTo uses the same per-queue snapshot traversal as
+            // the old foreach/ToArray on .NET and Unity IL2CPP, unlike TryTake.
+            int count = queue.Count;
+            var pool = ArrayPool<(int, int, int)>.Shared;
+            var snapshot = pool.Rent(count);
+            Exception callbackFailure = null;
+            try
+            {
+                queue.CopyTo(snapshot, 0);
+                for (int i = 0; i < count; i++)
+                {
+                    var (enemyId, playerId, towerId) = snapshot[i];
+                    try { NotifyTowerKillSubscribers(enemyId, playerId, towerId); }
+                    catch (Exception ex) { if (callbackFailure == null) callbackFailure = ex; }
+                }
+                queue.Clear();
+            }
+            finally { pool.Return(snapshot); }
             if (callbackFailure != null) throw callbackFailure;
         }
 
@@ -859,8 +898,7 @@ namespace BattleSystemECS.Core
 
         public int CreateEntity()
         {
-            // H-1 fix: ConcurrentStack is thread-safe
-            if (freeEntityIds.TryPop(out int entityId))
+            if (TryPopFreeEntityId(out int entityId))
             {
                 if (entityId >= 0 && entityId < MAX_ENTITIES)
                 {
@@ -1472,7 +1510,11 @@ namespace BattleSystemECS.Core
                     }
                 }
             }
-            freeEntityIds.Push(entityId);
+            lock (_freeEntityIdsSync)
+            {
+                _freeEntityIds.Push(entityId);
+                Volatile.Write(ref _freeEntityCount, _freeEntityIds.Count);
+            }
             // Round 103 — Buff Share: notify per-system caches to drop stale base-speed entries
             // for the recycled entityId (Claude bug scan fix #2: stale cache on ID reuse).
             if (wasTower)
@@ -1480,8 +1522,8 @@ namespace BattleSystemECS.Core
         }
 
         public int NextEntityId => nextEntityId;
-        public bool HasEntityCapacity => nextEntityId < MAX_ENTITIES || !freeEntityIds.IsEmpty;
-        public int AvailableEntityCapacity => Math.Max(0, MAX_ENTITIES - Volatile.Read(ref nextEntityId)) + freeEntityIds.Count;
+        public bool HasEntityCapacity => nextEntityId < MAX_ENTITIES || Volatile.Read(ref _freeEntityCount) != 0;
+        public int AvailableEntityCapacity => Math.Max(0, MAX_ENTITIES - Volatile.Read(ref nextEntityId)) + Volatile.Read(ref _freeEntityCount);
 
         private readonly struct DeferredWaveName
         {

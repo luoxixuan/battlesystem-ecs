@@ -82,6 +82,8 @@ namespace BattleSystemECS.Core.GAS
         private readonly Dictionary<(int, AttributeKey), List<Modifier>> _modifiers = new Dictionary<(int, AttributeKey), List<Modifier>>();
         private readonly HashSet<(int, AttributeKey)> _dirty = new HashSet<(int, AttributeKey)>();
         private readonly List<(int, AttributeKey)> _pending = new List<(int, AttributeKey)>();
+        // Attribute mutations and cleanup run in the serial simulation phase.
+        private readonly List<(int, AttributeKey)> _keysToClear = new List<(int, AttributeKey)>(8);
         private long _nextId, _sequence;
         // 热路径镜像：schema 定义按 key 数组缓存；_base 的稠密镜像（entity × key，值 + 存在位），
         // 每帧对全部实体的 SetBase 在值未变时免字典查询直接返回。_base 仍是唯一事实源，
@@ -167,7 +169,28 @@ namespace BattleSystemECS.Core.GAS
         internal bool BaseMatches(int entityId, AttributeKey key, float value)
             => _base.TryGetValue((entityId, key), out var current) && current.Equals(_schema.Get(key).Clamp(value));
         public void AggregateDirty() { _pending.Clear(); foreach (var slot in _dirty) _pending.Add(slot); _dirty.Clear(); for (int i = 0; i < _pending.Count; i++) Aggregate(_pending[i].Item1, _pending[i].Item2); }
-        public void ClearEntity(int entityId) { var keys = new List<(int, AttributeKey)>(); foreach (var pair in _base) if (pair.Key.Item1 == entityId) keys.Add(pair.Key); foreach (var pair in _computed) if (pair.Key.Item1 == entityId && !keys.Contains(pair.Key)) keys.Add(pair.Key); foreach (var pair in _dirty) if (pair.Item1 == entityId && !keys.Contains(pair)) keys.Add(pair); foreach (var key in keys) { _base.Remove(key); _computed.Remove(key); _dirty.Remove(key); } ClearMirror(entityId); foreach (var pair in _modifiers) if (pair.Key.Item1 == entityId) pair.Value.Clear(); }
+        public void ClearEntity(int entityId)
+        {
+            var keys = _keysToClear;
+            keys.Clear();
+            foreach (var pair in _base)
+                if (pair.Key.Item1 == entityId) keys.Add(pair.Key);
+            foreach (var pair in _computed)
+                if (pair.Key.Item1 == entityId && !keys.Contains(pair.Key)) keys.Add(pair.Key);
+            foreach (var key in _dirty)
+                if (key.Item1 == entityId && !keys.Contains(key)) keys.Add(key);
+            for (int i = 0; i < keys.Count; i++)
+            {
+                var key = keys[i];
+                _base.Remove(key);
+                _computed.Remove(key);
+                _dirty.Remove(key);
+            }
+            keys.Clear();
+            ClearMirror(entityId);
+            foreach (var pair in _modifiers)
+                if (pair.Key.Item1 == entityId) pair.Value.Clear();
+        }
         public void ClearAllComputed() { _computed.Clear(); }
         public void MarkAllDirty() { foreach (var pair in _base) _dirty.Add(pair.Key); foreach (var pair in _modifiers) _dirty.Add(pair.Key); }
         public float GetComputed(int entityId, AttributeKey key, float fallback = 0f) { if (_dirty.Contains((entityId, key))) AggregateDirty(); return _computed.TryGetValue((entityId, key), out var value) ? value : fallback; }

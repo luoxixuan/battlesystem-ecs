@@ -689,17 +689,8 @@ public void SetWaveNumber(int waveNumber)
         /// </summary>
         private void PublishHitEvent(int enemyId, int attackerId, float damage, bool isCrit)
         {
-            // Defensive: if the event bus has no subscribers at all, EventBus.Publish is
-            // a single lock + early-return. Still cheap, but we avoid the lock entirely
-            // when both events are empty subscriptions (bench hot path).
-            var hitPayload = new EnemyHitEvent
-            {
-                EnemyId = enemyId,
-                AttackerId = attackerId,
-                AttackerKind = 0, // player attack
-                Damage = damage,
-                IsCrit = isCrit
-            };
+            if (!_eventBus.EnemyHit.HasSubscribers && (!isCrit || !_eventBus.EnemyCrit.HasSubscribers)) return;
+            var hitPayload = new EnemyHitEvent(enemyId, attackerId, 0, damage, isCrit);
             _eventBus.EnemyHit.Publish(hitPayload);
             if (isCrit)
             {
