@@ -344,9 +344,9 @@ namespace BattleSystemECS.Systems
             float y = _store.PositionY[enemyId];
 
             int corpseId = _store.NecromancerQueueCorpse(enemyId, x, y, monsterType, hpPercentAtDeath, _currentSimTime);
-            if (corpseId < 0)
+            if (corpseId < 0 && _logger?.IsLogEnabled == true)
             {
-                _logger?.Log($"[NECRO] Corpse queue full — dropping corpse for enemy {enemyId}");
+                _logger.Log($"[NECRO] Corpse queue full — dropping corpse for enemy {enemyId}");
             }
         }
 

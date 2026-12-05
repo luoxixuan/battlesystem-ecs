@@ -9,6 +9,8 @@ namespace BattleSystemECS.Core
     {
         public static bool EnableLog { get; set; } = true;
 
+        public virtual bool IsLogEnabled => EnableLog;
+
         public void Log(string message)
         {
             if (EnableLog)

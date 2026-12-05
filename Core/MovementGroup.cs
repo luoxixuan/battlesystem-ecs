@@ -26,6 +26,7 @@ namespace BattleSystemECS.Systems
         private readonly System.Collections.Generic.List<(int enemyId, float damage)> _damageQueue
             = new System.Collections.Generic.List<(int, float)>(64);
         private int[] _cooldownEnemyIds = Array.Empty<int>();
+        private readonly System.Collections.Generic.List<int> _trapIds = new System.Collections.Generic.List<int>();
 
         public DeployableTrapSystem(ComponentStore store)
         {
@@ -74,17 +75,25 @@ namespace BattleSystemECS.Systems
                 }
             }
 
-            // Get active tower list (zero-alloc span).
-            var activeTowerSpan = _store.GetActiveTowerSpan();
-            if (activeTowerSpan.Length == 0) return;
-            var activeEnemySpan = _store.GetActiveEnemySpan();
+            // Trap exhaustion destroys a tower immediately and swap-removes it from the
+            // live list. Snapshot just the trap IDs in their original order, not all towers.
+            var activeTowers = _store.ActiveTowerIds;
+            _trapIds.Clear();
+            for (int t = 0; t < activeTowers.Count; t++)
+            {
+                int towerId = activeTowers[t];
+                if (_store.TowerIsTrap[towerId]) _trapIds.Add(towerId);
+            }
+            if (_trapIds.Count == 0) return;
 
+            // Stun/slow do not change enemy membership, and damage is applied after the scan.
+            var activeEnemies = _store.ActiveEnemyIds;
             _damageQueue.Clear();
 
             // For each active trap tower, scan active enemies in trigger radius.
-            for (int t = 0; t < activeTowerSpan.Length; t++)
+            for (int t = 0; t < _trapIds.Count; t++)
             {
-                int trapId = activeTowerSpan[t];
+                int trapId = _trapIds[t];
                 if (!_store.TowerIsTrap[trapId]) continue;
                 int charges = _store.TowerTrapCharges[trapId];
                 if (charges == 0) continue; // 0 = no charges left, inactive
@@ -100,9 +109,9 @@ namespace BattleSystemECS.Systems
                 // Instead, a trap triggers at most once per frame, on the closest enemy.
                 int bestEnemy = -1;
                 float bestDistSq = float.MaxValue;
-                for (int e = 0; e < activeEnemySpan.Length; e++)
+                for (int e = 0; e < activeEnemies.Count; e++)
                 {
-                    int enemyId = activeEnemySpan[e];
+                    int enemyId = activeEnemies[e];
                     if (!_store.EnemyActive[enemyId]) continue;
                     // Check per-enemy per-trap cooldown
                     if (cooldownDict != null

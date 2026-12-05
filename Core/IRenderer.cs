@@ -5,6 +5,8 @@ namespace BattleSystemECS.Core
     /// </summary>
     public interface IRenderer
     {
+        // Renderers that discard informational logs can opt out before a caller formats one.
+        bool IsLogEnabled => true;
         void Log(string message);
         void LogBattle(string message);
         void LogDamage(string attacker, string defender, float damage, bool isCritical);

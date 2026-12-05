@@ -1694,6 +1694,8 @@ namespace BattleSystemECS.Core
             return new List<int>(_activeEnemyIds);
         }
 
+        internal void CopyActiveEnemyIdsTo(int[] destination) => _activeEnemyIds.CopyTo(destination);
+
         public int GetActiveEnemyCount()
         {
             return _activeEnemyIds.Count;

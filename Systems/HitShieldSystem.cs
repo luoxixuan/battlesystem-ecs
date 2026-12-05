@@ -25,7 +25,7 @@ namespace BattleSystemECS.Systems
         private readonly IRenderer renderer;
 
         // Cached per-turn to avoid per-frame store lookups
-        private int[] _cachedActiveEnemyIds;
+        private int[] _cachedActiveEnemyIds = System.Array.Empty<int>();
         private int _cachedCount;
         private bool _turnCached;
 
@@ -33,10 +33,6 @@ namespace BattleSystemECS.Systems
         {
             this.store = store;
             this.renderer = renderer;
-            // Use GetActiveEnemySpan() which returns ReadOnlySpan<int> — convert to array for caching
-            var span = store.GetActiveEnemySpan();
-            _cachedActiveEnemyIds = span.ToArray();
-            _cachedCount = _cachedActiveEnemyIds.Length;
             _turnCached = false;
         }
 
@@ -45,9 +41,11 @@ namespace BattleSystemECS.Systems
         /// </summary>
         public void SetTurn(int currentTurn)
         {
-            var span = store.GetActiveEnemySpan();
-            _cachedActiveEnemyIds = span.ToArray();
-            _cachedCount = _cachedActiveEnemyIds.Length;
+            // Keep the SetTurn membership and order even when later stages mutate the live list.
+            _cachedCount = store.GetActiveEnemyCount();
+            if (_cachedActiveEnemyIds.Length < _cachedCount)
+                System.Array.Resize(ref _cachedActiveEnemyIds, System.Math.Max(_cachedCount, System.Math.Max(16, _cachedActiveEnemyIds.Length * 2)));
+            store.CopyActiveEnemyIdsTo(_cachedActiveEnemyIds);
             _turnCached = true;
         }
 
