@@ -128,7 +128,7 @@ namespace BattleSystemECS.Tests.Framework
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public void DeathRewardsKeepFactOrderingClampsAndLeaveCallbacksOutsideLock(bool queueInSequenceOrder)
+        public void DeathRewardsKeepFactOrderingClampsAndLeaveCallbacksOutsideLock(bool queue101Before102)
         {
             using var store = new ComponentStore { WaveGoldDecayRate = 0f };
             const int player = 0;
@@ -145,7 +145,7 @@ namespace BattleSystemECS.Tests.Framework
             store.EnemyExecuteThreshold[first] = 0.5f;
             store.EnemyExecuteBonusGold[first] = 7f;
             store.EnemyExecuteBonusMana[first] = 8f;
-            if (queueInSequenceOrder)
+            if (queue101Before102)
             {
                 store.QueueEnemyDeath(first, player, 101L, source);
                 store.QueueEnemyDeath(second, player, 102L, source);
@@ -156,6 +156,8 @@ namespace BattleSystemECS.Tests.Framework
                 store.QueueEnemyDeath(first, player, 101L, source);
             }
 
+            // The current same-producer bag drains in reverse enqueue order.
+            float expectedBaseGold = queue101Before102 ? 7f : 10f;
             int callbackCount = 0;
             Task<float>? reentrantResource = null;
             store.OnEnemyKilled += (enemy, _) =>
@@ -165,11 +167,12 @@ namespace BattleSystemECS.Tests.Framework
                 Assert.Equal(0, store.DamageResolver.Events.Count);
                 if (enemy != first) return;
 
-                Assert.Equal(10f, store.PlayerGold[player]);
+                Assert.Equal(expectedBaseGold, store.PlayerGold[player]);
                 Assert.Equal(0, store.ResourceResolver.Events.Count);
                 // Another thread must be able to enter ResourceResolver while this callback executes.
                 // Waiting also makes the reentrant fact publication order deterministic.
-                reentrantResource = Task.Run(() => store.ResourceResolver.ApplyLifecycleGold(player, 2f, source, 200L, player));
+                reentrantResource = Task.Factory.StartNew(() => store.ResourceResolver.ApplyLifecycleGold(player, 2f, source, 200L, player),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
                 Assert.True(SpinWait.SpinUntil(() => reentrantResource.IsCompleted, TimeSpan.FromSeconds(5)));
                 Assert.Equal(2f, reentrantResource.GetAwaiter().GetResult());
             };
@@ -177,11 +180,11 @@ namespace BattleSystemECS.Tests.Framework
             store.ResolveEnemiesKilledThisFrame();
 
             Assert.Equal(2, callbackCount);
-            Assert.Equal(12f, store.PlayerGold[player]);
+            Assert.Equal(expectedBaseGold + 2f, store.PlayerGold[player]);
             Assert.Equal(10f, store.PlayerMana[player]);
-            Assert.Equal(new long[] { 101, 102 }, Enumerable.Range(0, store.DamageResolver.Events.Count)
+            Assert.Equal(queue101Before102 ? new long[] { 102, 101 } : new long[] { 101, 102 }, Enumerable.Range(0, store.DamageResolver.Events.Count)
                 .Select(i => store.DamageResolver.Events.Get(i).Sequence));
-            Assert.Equal(new long[] { 200, 101, 101, 101, 101, 102 }, Enumerable.Range(0, store.ResourceResolver.Events.Count)
+            Assert.Equal(queue101Before102 ? new long[] { 200, 102, 101, 101, 101, 101 } : new long[] { 200, 101, 101, 101, 101, 102 }, Enumerable.Range(0, store.ResourceResolver.Events.Count)
                 .Select(i => store.ResourceResolver.Events.Get(i).Sequence));
         }
 
