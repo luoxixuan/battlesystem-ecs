@@ -295,7 +295,20 @@ namespace BattleSystemECS.Core
         public int[] CorpseOwnerId = new int[MAX_CORPSE_QUEUE];
         public float[] CorpseHealth = new float[MAX_CORPSE_QUEUE];
         public float[] CorpseDeathTime = new float[MAX_CORPSE_QUEUE];
-        public bool[] CorpseActive = new bool[MAX_CORPSE_QUEUE];  // true = slot in use
+        private bool[] _corpseActiveSlots = new bool[MAX_CORPSE_QUEUE];  // true = slot in use
+        private bool _corpseSlotsEscaped;
+        private int _trackedCorpseCount;
+
+        // Legacy callers can keep and mutate the raw array. After exposure or
+        // replacement its occupancy cannot be inferred from our count.
+        public bool[] CorpseActive
+        {
+            get { System.Threading.Volatile.Write(ref _corpseSlotsEscaped, true); return _corpseActiveSlots; }
+            set { System.Threading.Volatile.Write(ref _corpseSlotsEscaped, true); _corpseActiveSlots = value; }
+        }
+
+        internal bool IsCorpseSlotActive(int corpseId) => _corpseActiveSlots[corpseId];
+        internal bool EnableCorpseFullEarlyOut { get; set; } = true;
         public bool[] CorpseReanimated = new bool[MAX_CORPSE_QUEUE];  // true = already reanimated, cannot be resurrected again
         private int _nextCorpseId = 0;
 
@@ -660,10 +673,14 @@ namespace BattleSystemECS.Core
         /// </summary>
         public int NecromancerQueueCorpse(int enemyId, float x, float y, string monsterType, float hpPercent, float simTime)
         {
+            bool trackOccupancy = !System.Threading.Volatile.Read(ref _corpseSlotsEscaped);
+            if (EnableCorpseFullEarlyOut && trackOccupancy && _trackedCorpseCount == MAX_CORPSE_QUEUE)
+                return -1;
+
             for (int i = 0; i < MAX_CORPSE_QUEUE; i++)
             {
                 int candidateId = (_nextCorpseId + i) % MAX_CORPSE_QUEUE;
-                if (CorpseActive[candidateId]) continue;
+                if (_corpseActiveSlots[candidateId]) continue;
 
                 CorpseX[candidateId] = x;
                 CorpseY[candidateId] = y;
@@ -671,7 +688,8 @@ namespace BattleSystemECS.Core
                 CorpseOwnerId[candidateId] = -1; // unclaimed
                 CorpseHealth[candidateId] = hpPercent;
                 CorpseDeathTime[candidateId] = simTime;
-                CorpseActive[candidateId] = true;
+                _corpseActiveSlots[candidateId] = true;
+                if (trackOccupancy) _trackedCorpseCount++;
                 CorpseReanimated[candidateId] = false;
                 _nextCorpseId = (candidateId + 1) % MAX_CORPSE_QUEUE;
                 return candidateId;
@@ -685,8 +703,9 @@ namespace BattleSystemECS.Core
         public void ExpireCorpse(int corpseId)
         {
             if (corpseId < 0 || corpseId >= MAX_CORPSE_QUEUE) return;
-            if (!CorpseActive[corpseId]) return;
-            CorpseActive[corpseId] = false;
+            if (!_corpseActiveSlots[corpseId]) return;
+            _corpseActiveSlots[corpseId] = false;
+            if (!System.Threading.Volatile.Read(ref _corpseSlotsEscaped)) _trackedCorpseCount--;
             CorpseX[corpseId] = 0f;
             CorpseY[corpseId] = 0f;
             CorpseMonsterType[corpseId] = null;

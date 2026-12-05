@@ -136,7 +136,7 @@ namespace BattleSystemECS.Systems
 
             for (int i = 0; i < ComponentStore.MAX_CORPSE_QUEUE; i++)
             {
-                if (!_store.CorpseActive[i]) continue;
+                if (!_store.IsCorpseSlotActive(i)) continue;
                 if (_store.CorpseReanimated[i]) continue;
                 if (_store.CorpseOwnerId[i] >= 0) continue; // already claimed
 
@@ -198,7 +198,7 @@ namespace BattleSystemECS.Systems
 
             for (int i = 0; i < ComponentStore.MAX_CORPSE_QUEUE; i++)
             {
-                if (!_store.CorpseActive[i]) continue;
+                if (!_store.IsCorpseSlotActive(i)) continue;
                 if (_store.CorpseReanimated[i]) continue;
                 if (_store.CorpseOwnerId[i] >= 0) continue; // already claimed by a necromancer
 
@@ -232,7 +232,7 @@ namespace BattleSystemECS.Systems
             int required = 0;
             for (int i = 0; i < ComponentStore.MAX_CORPSE_QUEUE; i++)
             {
-                if (!_store.CorpseActive[i] || _store.CorpseReanimated[i] || _store.CorpseOwnerId[i] >= 0) continue;
+                if (!_store.IsCorpseSlotActive(i) || _store.CorpseReanimated[i] || _store.CorpseOwnerId[i] >= 0) continue;
                 float dx = _store.CorpseX[i] - centerX;
                 float dy = _store.CorpseY[i] - centerY;
                 if (dx * dx + dy * dy > radiusSq) continue;
